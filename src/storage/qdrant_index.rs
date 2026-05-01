@@ -1,0 +1,199 @@
+//! Qdrant-backed [`MemoryVectorIndex`](super::traits::MemoryVectorIndex). Point IDs are memory UUIDs.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use qdrant_client::qdrant::point_id::PointIdOptions;
+use qdrant_client::qdrant::{
+    CreateCollectionBuilder, DeletePointsBuilder, Distance, PointStruct, PointsIdsList,
+    ScoredPoint, SearchPointsBuilder, UpsertPointsBuilder, VectorParamsBuilder,
+};
+use qdrant_client::Payload;
+use qdrant_client::Qdrant;
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::storage::traits::MemoryVectorIndex;
+use crate::JarvisMemoryError;
+
+fn qdrant_err(e: impl std::fmt::Display) -> JarvisMemoryError {
+    JarvisMemoryError::InvalidState(format!("qdrant: {e}"))
+}
+
+fn qdrant_create_conflict_message(msg: impl AsRef<str>) -> bool {
+    let lower = msg.as_ref().to_ascii_lowercase();
+    lower.contains("already exists")
+        || lower.contains("already_exist")
+        || lower.contains("resource exists")
+}
+
+/// Best-effort match for duplicate collection errors across Qdrant / tonic builds.
+pub(crate) fn qdrant_create_collection_conflict(err: &qdrant_client::QdrantError) -> bool {
+    let display = err.to_string();
+    if qdrant_create_conflict_message(&display) {
+        return true;
+    }
+    qdrant_create_conflict_message(&format!("{err:?}"))
+}
+
+fn scored_point_uuid(sp: &ScoredPoint) -> Option<Uuid> {
+    let id = sp.id.as_ref()?;
+    match id.point_id_options.as_ref()? {
+        PointIdOptions::Uuid(s) => Uuid::parse_str(s).ok(),
+        PointIdOptions::Num(_) => None,
+    }
+}
+
+/// Semantic index using a Qdrant collection; point id = Postgres `memories.id`.
+pub struct QdrantMemoryIndex {
+    client: Arc<Qdrant>,
+    collection: String,
+    dims: usize,
+}
+
+impl QdrantMemoryIndex {
+    pub fn new(client: Arc<Qdrant>, collection: impl Into<String>, dims: usize) -> Self {
+        Self {
+            client,
+            collection: collection.into(),
+            dims,
+        }
+    }
+
+    /// Create the backing collection if missing. Treats "already exists" conflicts as success.
+    pub async fn ensure_collection(&self) -> Result<(), JarvisMemoryError> {
+        self.ensure_collection_with_distance(Distance::Cosine).await
+    }
+
+    /// Same as [`Self::ensure_collection`] with an explicit vector distance metric.
+    pub async fn ensure_collection_with_distance(
+        &self,
+        distance: Distance,
+    ) -> Result<(), JarvisMemoryError> {
+        let dims_u64 = u64::try_from(self.dims).map_err(|_| {
+            JarvisMemoryError::InvalidState(format!("qdrant vector dims {} overflow", self.dims))
+        })?;
+        let create = CreateCollectionBuilder::new(self.collection.as_str())
+            .vectors_config(VectorParamsBuilder::new(dims_u64, distance));
+        match self.client.create_collection(create).await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                if qdrant_create_collection_conflict(&e) {
+                    Ok(())
+                } else {
+                    Err(qdrant_err(e))
+                }
+            }
+        }
+    }
+
+    /// gRPC URL (e.g. `http://localhost:6334`).
+    pub async fn connect(
+        url: &str,
+        api_key: Option<&str>,
+        collection: impl Into<String>,
+        dims: usize,
+    ) -> Result<Self, JarvisMemoryError> {
+        let mut b = Qdrant::from_url(url);
+        if let Some(k) = api_key {
+            if !k.is_empty() {
+                b = b.api_key(k);
+            }
+        }
+        let client = Arc::new(b.build().map_err(qdrant_err)?);
+        Ok(Self::new(client, collection, dims))
+    }
+}
+
+#[async_trait]
+impl MemoryVectorIndex for QdrantMemoryIndex {
+    async fn search_similar(
+        &self,
+        vector: &[f32],
+        limit: usize,
+    ) -> Result<Vec<Uuid>, JarvisMemoryError> {
+        if vector.len() != self.dims {
+            return Err(JarvisMemoryError::InvalidState(format!(
+                "query vector dims {} mismatch index dims {}",
+                vector.len(),
+                self.dims
+            )));
+        }
+        let lim = limit.max(1) as u64;
+        let rsp = self
+            .client
+            .search_points(SearchPointsBuilder::new(
+                &self.collection,
+                vector.to_vec(),
+                lim,
+            ))
+            .await
+            .map_err(qdrant_err)?;
+
+        let mut out = Vec::with_capacity(rsp.result.len());
+        for sp in rsp.result {
+            if let Some(u) = scored_point_uuid(&sp) {
+                out.push(u);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn upsert_memory_vector(
+        &self,
+        id: Uuid,
+        vector: Vec<f32>,
+        payload: Value,
+    ) -> Result<(), JarvisMemoryError> {
+        if vector.len() != self.dims {
+            return Err(JarvisMemoryError::InvalidState(format!(
+                "vector dims {} mismatch index dims {}",
+                vector.len(),
+                self.dims
+            )));
+        }
+        let pl = Payload::try_from(payload).map_err(|e| qdrant_err(e))?;
+        let point = PointStruct::new(id, vector, pl);
+        self.client
+            .upsert_points(UpsertPointsBuilder::new(&self.collection, vec![point]).wait(true))
+            .await
+            .map_err(qdrant_err)?;
+        Ok(())
+    }
+
+    async fn delete_memory_vector(&self, id: Uuid) -> Result<(), JarvisMemoryError> {
+        self.client
+            .delete_points(
+                DeletePointsBuilder::new(&self.collection)
+                    .points(PointsIdsList {
+                        ids: vec![id.into()],
+                    })
+                    .wait(true),
+            )
+            .await
+            .map_err(qdrant_err)?;
+        Ok(())
+    }
+
+    fn dimensions(&self) -> usize {
+        self.dims
+    }
+
+    fn is_real_index(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sniff_create_conflict_aliases() {
+        assert!(qdrant_create_conflict_message(
+            r#"already exists collection memory"#
+        ));
+        assert!(qdrant_create_conflict_message(r#"RESOURCE EXISTS xyz"#));
+        assert!(!qdrant_create_conflict_message(r#"broken connection"#));
+    }
+}

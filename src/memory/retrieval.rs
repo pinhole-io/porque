@@ -1,0 +1,1259 @@
+//! Context-aware retrieval, pattern conflict narrowing, deterministic budget ranking.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::memory::{
+    bucket_priority, sort_goals_by_query_order, ContradictionRecord, GoalRecord, MemoryRecord,
+    MemoryState, MemoryType, RetrievalLogEntry, RetrievalQuery, ScoredMemory, UserProfileVersion,
+};
+use crate::storage::{
+    HotContextCache, JarvisMemoryStore, MemoryVectorIndex, PostgresMemoryStore, WarmPathBlobCache,
+};
+use crate::JarvisMemoryError;
+
+/// Serialized shape for `[RetrieveOpts::goals_cache_key]` warm-cache entries (`goals` only).
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct GoalsCacheEnvelope {
+    pub goals: Vec<GoalRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RetrievalDegraded {
+    None,
+    VectorError { detail: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct RetrievalOutput {
+    pub items: Vec<ScoredMemory>,
+    /// Consolidated snapshot for prompt shaping; absent when disabled or unset in DB.
+    pub profile_snapshot: Option<UserProfileVersion>,
+    /// Active goals in `RetrievalQuery::active_goal_ids` order (capped).
+    pub active_goals: Vec<GoalRecord>,
+    pub degraded: RetrievalDegraded,
+}
+
+#[derive(Clone, Debug)]
+pub struct RetrieveOpts {
+    pub redis_hint_key: Option<String>,
+    /// When true, Redis hint errors are treated as no hints (retrieval continues).
+    pub redis_hints_degraded_ok: bool,
+    pub lexical_fallback_snippet: Option<String>,
+    pub similarity_candidate_limit: usize,
+    pub fallback_candidate_limit: i64,
+    pub minimum_loaded_before_fallback: usize,
+    pub max_budget_items: usize,
+    pub include_latest_profile: bool,
+    /// Max active goals returned (after filter + sort). Use 0 to omit goals.
+    pub max_goal_items: usize,
+    /// Include `contested` / `restructuring` memories in the ranking path. Defaults to excluding them.
+    pub include_non_stable_memories: bool,
+    /// Optional warm-cache key (`WarmPathBlobCache`) for serialized [`UserProfileVersion`] JSON blobs.
+    pub profile_cache_key: Option<String>,
+    /// Optional warm-cache key for `[GoalsCacheEnvelope]` JSON blobs (goals retained + sorted server-side).
+    pub goals_cache_key: Option<String>,
+    /// TTL (seconds) for warm-cache writes; Redis honors it; [`crate::storage::LocalWarmBlobCache`] ignores TTL.
+    pub warm_cache_ttl_secs: u64,
+}
+
+impl Default for RetrieveOpts {
+    fn default() -> Self {
+        Self {
+            redis_hint_key: None,
+            redis_hints_degraded_ok: false,
+            lexical_fallback_snippet: None,
+            similarity_candidate_limit: 64,
+            fallback_candidate_limit: 256,
+            minimum_loaded_before_fallback: 8,
+            max_budget_items: 16,
+            include_latest_profile: true,
+            max_goal_items: 8,
+            include_non_stable_memories: false,
+            profile_cache_key: None,
+            goals_cache_key: None,
+            warm_cache_ttl_secs: 300,
+        }
+    }
+}
+
+/// Voice hint resolved from explicit user instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplicitVoice {
+    Concise,
+    Detailed,
+}
+
+#[derive(Clone)]
+pub struct MemoryRetriever {
+    pub store: Arc<PostgresMemoryStore>,
+    pub vector: Arc<dyn MemoryVectorIndex + Send + Sync>,
+    pub hints: Arc<dyn HotContextCache + Send + Sync>,
+    pub warm: Option<Arc<dyn WarmPathBlobCache + Send + Sync>>,
+}
+
+impl MemoryRetriever {
+    pub fn new(
+        store: Arc<PostgresMemoryStore>,
+        vector: Arc<dyn MemoryVectorIndex + Send + Sync>,
+        hints: Arc<dyn HotContextCache + Send + Sync>,
+    ) -> Self {
+        Self {
+            store,
+            vector,
+            hints,
+            warm: None,
+        }
+    }
+
+    pub fn with_warm(
+        store: Arc<PostgresMemoryStore>,
+        vector: Arc<dyn MemoryVectorIndex + Send + Sync>,
+        hints: Arc<dyn HotContextCache + Send + Sync>,
+        warm: Arc<dyn WarmPathBlobCache + Send + Sync>,
+    ) -> Self {
+        Self {
+            store,
+            vector,
+            hints,
+            warm: Some(warm),
+        }
+    }
+
+    pub async fn retrieve(
+        &self,
+        query: &RetrievalQuery,
+        retrieval_query_id: Uuid,
+        session_id: Option<Uuid>,
+        opts: RetrieveOpts,
+    ) -> Result<(RetrievalOutput, Vec<RetrievalLogEntry>), JarvisMemoryError> {
+        let profile_snapshot = if opts.include_latest_profile {
+            Self::resolve_profile_snapshot(self.store.clone(), self.warm.clone(), &opts).await?
+        } else {
+            None
+        };
+
+        let active_goals =
+            Self::resolve_active_goals_cached(self.store.clone(), self.warm.clone(), query, &opts)
+                .await?;
+
+        let mut degraded = RetrievalDegraded::None;
+        let mut sim = HashMap::<Uuid, f32>::new();
+        let mut ordered = Vec::<Uuid>::new();
+
+        if self.vector.is_real_index() {
+            match self
+                .vector
+                .search_similar(&query.query_vector, opts.similarity_candidate_limit)
+                .await
+            {
+                Ok(ids) => {
+                    for (rank, id) in ids.into_iter().enumerate() {
+                        sim.insert(id, decay_from_rank(rank));
+                        ordered.push(id);
+                    }
+                }
+                Err(e) => {
+                    degraded = RetrievalDegraded::VectorError {
+                        detail: format!("{e:?}"),
+                    };
+                }
+            }
+        }
+
+        if let Some(k) = &opts.redis_hint_key {
+            let hinted: Vec<Uuid> = if opts.redis_hints_degraded_ok {
+                match self.hints.get_hint_ids(k).await {
+                    Ok(v) => v.unwrap_or_default(),
+                    Err(_) => vec![],
+                }
+            } else {
+                self.hints.get_hint_ids(k).await?.unwrap_or_default()
+            };
+            for h in hinted.into_iter() {
+                if !ordered.contains(&h) {
+                    ordered.push(h);
+                }
+                sim.entry(h).or_insert(0.55_f32);
+            }
+        }
+
+        let mut uniq = Vec::<Uuid>::new();
+        let mut seen = HashSet::new();
+        for id in ordered.iter().copied() {
+            if seen.insert(id) {
+                uniq.push(id);
+            }
+        }
+
+        let mut memories = self.store.fetch_memories(&uniq).await?;
+
+        if memories.len() < opts.minimum_loaded_before_fallback {
+            if let Some(s) = &opts.lexical_fallback_snippet {
+                if s.trim().len() >= 3 {
+                    let fb = self
+                        .store
+                        .fallback_candidates(
+                            query.temporal_anchor,
+                            Some(s.trim()),
+                            opts.fallback_candidate_limit,
+                        )
+                        .await?;
+                    for m in fb {
+                        let mid = m.id;
+                        if seen.insert(mid) {
+                            uniq.push(mid);
+                            memories.push(m);
+                            sim.entry(mid).or_insert(0.4_f32);
+                        }
+                    }
+                }
+            }
+        }
+
+        memories.sort_by_key(|m| m.id);
+
+        let mem_ids: Vec<Uuid> = memories.iter().map(|m| m.id).collect();
+        let superseded: HashSet<Uuid> = if mem_ids.is_empty() {
+            HashSet::new()
+        } else {
+            self.store
+                .superseded_targets_among_ids(&mem_ids)
+                .await?
+                .into_iter()
+                .collect()
+        };
+
+        let vocal = derive_explicit_voice(query);
+
+        let (filtered_scored, mut logs) = filter_and_precursor_logs(
+            query,
+            &memories,
+            &sim,
+            vocal,
+            retrieval_query_id,
+            session_id,
+            &superseded,
+            !opts.include_non_stable_memories,
+        )?;
+
+        let merged = reconcile_pattern_preferences(
+            query,
+            vocal,
+            filtered_scored,
+            retrieval_query_id,
+            session_id,
+            &mut logs,
+        )?;
+
+        let contradiction_ids: Vec<Uuid> = merged.iter().map(|s| s.memory.id).collect();
+        let active_contradictions = self
+            .store
+            .fetch_active_contradictions_touching_any(&contradiction_ids)
+            .await?;
+
+        let merged = apply_active_contradiction_resolution(
+            merged,
+            &active_contradictions,
+            retrieval_query_id,
+            session_id,
+            &mut logs,
+        );
+
+        let budgeted = prioritize_within_budget(&merged, opts.max_budget_items);
+
+        for sel in budgeted.iter() {
+            logs.push(RetrievalLogEntry {
+                retrieval_query_id,
+                session_id,
+                memory_id: Some(sel.memory.id),
+                action: "selected".into(),
+                scores_json: serde_json::json!({
+                     "similarity": sel.similarity,
+                     "relevance": sel.relevance,
+                }),
+            });
+        }
+
+        self.store.append_retrieval_logs(&logs).await?;
+
+        Ok((
+            RetrievalOutput {
+                items: budgeted.clone(),
+                profile_snapshot,
+                active_goals,
+                degraded,
+            },
+            logs.clone(),
+        ))
+    }
+
+    async fn resolve_profile_snapshot(
+        store: Arc<PostgresMemoryStore>,
+        warm: Option<Arc<dyn WarmPathBlobCache + Send + Sync>>,
+        opts: &RetrieveOpts,
+    ) -> Result<Option<UserProfileVersion>, JarvisMemoryError> {
+        match (&warm, &opts.profile_cache_key) {
+            (Some(cache), Some(key)) => {
+                if let Some(v) = cache.get_json(key).await? {
+                    if let Ok(p) = serde_json::from_value::<UserProfileVersion>(v.clone()) {
+                        return Ok(Some(p));
+                    }
+                }
+                let db = store.fetch_latest_profile().await?;
+                if let Some(ref profile) = db {
+                    let json = serde_json::to_value(profile).map_err(|e| {
+                        JarvisMemoryError::InvalidState(format!("profile serde: {e}"))
+                    })?;
+                    cache
+                        .set_json(key.as_str(), json, opts.warm_cache_ttl_secs)
+                        .await?;
+                }
+                Ok(db)
+            }
+            _ => store.fetch_latest_profile().await,
+        }
+    }
+
+    async fn resolve_active_goals_cached(
+        store: Arc<PostgresMemoryStore>,
+        warm: Option<Arc<dyn WarmPathBlobCache + Send + Sync>>,
+        query: &RetrievalQuery,
+        opts: &RetrieveOpts,
+    ) -> Result<Vec<GoalRecord>, JarvisMemoryError> {
+        if query.active_goal_ids.is_empty() || opts.max_goal_items == 0 {
+            return Ok(Vec::new());
+        }
+        match (&warm, &opts.goals_cache_key) {
+            (Some(cache), Some(key)) => {
+                if let Some(raw) = cache.get_json(key).await? {
+                    if let Ok(env) = serde_json::from_value::<GoalsCacheEnvelope>(raw.clone()) {
+                        let g = finalize_cached_goals(env.goals, query, opts.max_goal_items);
+                        return Ok(g);
+                    }
+                }
+                let mut g = store
+                    .fetch_active_goals_by_ids(&query.active_goal_ids)
+                    .await?;
+                g = sort_goals_by_query_order(g, &query.active_goal_ids);
+                g.truncate(opts.max_goal_items);
+                let env =
+                    serde_json::to_value(GoalsCacheEnvelope { goals: g.clone() }).map_err(|e| {
+                        JarvisMemoryError::InvalidState(format!("goals cache serde: {e}"))
+                    })?;
+                cache
+                    .set_json(key.as_str(), env, opts.warm_cache_ttl_secs)
+                    .await?;
+                Ok(g)
+            }
+            _ => {
+                let mut g = store
+                    .fetch_active_goals_by_ids(&query.active_goal_ids)
+                    .await?;
+                g = sort_goals_by_query_order(g, &query.active_goal_ids);
+                g.truncate(opts.max_goal_items);
+                Ok(g)
+            }
+        }
+    }
+}
+
+fn finalize_cached_goals(
+    mut goals: Vec<GoalRecord>,
+    query: &RetrievalQuery,
+    max_items: usize,
+) -> Vec<GoalRecord> {
+    goals.retain(|g| query.active_goal_ids.contains(&g.id));
+    goals = sort_goals_by_query_order(goals, &query.active_goal_ids);
+    goals.truncate(max_items);
+    goals
+}
+
+fn contradiction_total_cmp_f32(x: f32, y: f32) -> std::cmp::Ordering {
+    x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
+}
+
+fn memory_state_contradiction_rank(s: MemoryState) -> u8 {
+    match s {
+        MemoryState::Stable => 2,
+        MemoryState::Contested => 1,
+        MemoryState::Restructuring => 0,
+    }
+}
+
+/// Deterministic winner between two scored candidates for an active contradiction pair.
+pub fn pick_contradiction_winner_pair<'a>(
+    a: &'a ScoredMemory,
+    b: &'a ScoredMemory,
+) -> (&'a ScoredMemory, &'a ScoredMemory) {
+    use std::cmp::Ordering;
+    match contradiction_total_cmp_f32(a.relevance, b.relevance) {
+        Ordering::Greater => (a, b),
+        Ordering::Less => (b, a),
+        Ordering::Equal => match contradiction_total_cmp_f32(a.similarity, b.similarity) {
+            Ordering::Greater => (a, b),
+            Ordering::Less => (b, a),
+            Ordering::Equal => {
+                match memory_state_contradiction_rank(a.memory.state)
+                    .cmp(&memory_state_contradiction_rank(b.memory.state))
+                {
+                    Ordering::Greater => (a, b),
+                    Ordering::Less => (b, a),
+                    Ordering::Equal => match a.memory.updated_at.cmp(&b.memory.updated_at) {
+                        Ordering::Greater => (a, b),
+                        Ordering::Less => (b, a),
+                        Ordering::Equal => {
+                            if a.memory.id >= b.memory.id {
+                                (a, b)
+                            } else {
+                                (b, a)
+                            }
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
+/// Drop the losing side for each active contradiction when both memories are still present;
+/// log single-sided tension when only one side remains.
+pub fn apply_active_contradiction_resolution(
+    mut scored: Vec<ScoredMemory>,
+    contradictions: &[ContradictionRecord],
+    retrieval_query_id: Uuid,
+    session_id: Option<Uuid>,
+    logs: &mut Vec<RetrievalLogEntry>,
+) -> Vec<ScoredMemory> {
+    let mut c_sorted = contradictions.to_vec();
+    c_sorted.sort_by_key(|c| c.id);
+
+    for c in c_sorted {
+        let has_a = scored.iter().any(|s| s.memory.id == c.memory_a_id);
+        let has_b = scored.iter().any(|s| s.memory.id == c.memory_b_id);
+        match (has_a, has_b) {
+            (true, true) => {
+                let a = scored
+                    .iter()
+                    .find(|s| s.memory.id == c.memory_a_id)
+                    .expect("memory_a in list");
+                let b = scored
+                    .iter()
+                    .find(|s| s.memory.id == c.memory_b_id)
+                    .expect("memory_b in list");
+                let (winner, loser) = pick_contradiction_winner_pair(a, b);
+                let loser_id = loser.memory.id;
+                let winner_id = winner.memory.id;
+                scored.retain(|s| s.memory.id != loser_id);
+                logs.push(RetrievalLogEntry {
+                    retrieval_query_id,
+                    session_id,
+                    memory_id: Some(loser_id),
+                    action: "filtered_active_contradiction".into(),
+                    scores_json: serde_json::json!({
+                        "contradiction_id": c.id,
+                        "winner_memory_id": winner_id,
+                        "loser_memory_id": loser_id,
+                        "domain": c.domain,
+                    }),
+                });
+            }
+            (true, false) | (false, true) => {
+                let present_id = if has_a { c.memory_a_id } else { c.memory_b_id };
+                let absent_id = if has_a { c.memory_b_id } else { c.memory_a_id };
+                logs.push(RetrievalLogEntry {
+                    retrieval_query_id,
+                    session_id,
+                    memory_id: Some(present_id),
+                    action: "contradiction_tension_single_side".into(),
+                    scores_json: serde_json::json!({
+                        "contradiction_id": c.id,
+                        "present_memory_id": present_id,
+                        "absent_partner_id": absent_id,
+                        "domain": c.domain,
+                    }),
+                });
+            }
+            (false, false) => {}
+        }
+    }
+    scored.sort_by(|a, b| a.memory.id.cmp(&b.memory.id));
+    scored
+}
+
+fn decay_from_rank(rank: usize) -> f32 {
+    (1.0_f32 - rank as f32 * 0.035_f32).clamp(0.08_f32, 1.0_f32)
+}
+
+fn derive_explicit_voice(q: &RetrievalQuery) -> Option<ExplicitVoice> {
+    let blob = format!(
+        "{} {}",
+        q.explicit_instruction.clone().unwrap_or_default(),
+        q.embedding_source_text
+    )
+    .to_ascii_lowercase();
+    if blob.contains("short") || blob.contains("concise") || blob.contains("terse") {
+        Some(ExplicitVoice::Concise)
+    } else if blob.contains("long") || blob.contains("detailed") || blob.contains("thorough") {
+        Some(ExplicitVoice::Detailed)
+    } else {
+        None
+    }
+}
+
+fn aligns_explicit_voice(voice: &ExplicitVoice, sm: &ScoredMemory) -> bool {
+    let text = format!(
+        "{} {}",
+        sm.memory.summary.clone().unwrap_or_default(),
+        sm.memory.content
+    )
+    .to_ascii_lowercase();
+    match voice {
+        ExplicitVoice::Concise => {
+            text.contains("concise")
+                || text.contains("terse")
+                || text.contains("short")
+                || text.contains("brief")
+        }
+        ExplicitVoice::Detailed => {
+            text.contains("detail")
+                || text.contains("long")
+                || text.contains("thorough")
+                || text.contains("deep")
+        }
+    }
+}
+
+fn applies_score(memory: &MemoryRecord, query: &RetrievalQuery) -> f32 {
+    memory
+        .applies_when
+        .as_ref()
+        .map(|c| c.match_score(query))
+        .unwrap_or(1.0_f32)
+}
+
+pub fn lexical_overlap(question: &str, memory_blob: &str) -> f32 {
+    let qtokens = normalize_tokens(question);
+    if qtokens.is_empty() {
+        return 0.0;
+    }
+    let corpus = normalize_tokens(memory_blob)
+        .into_iter()
+        .collect::<HashSet<_>>();
+    if corpus.is_empty() {
+        return 0.0;
+    }
+    let hits = qtokens.iter().filter(|t| corpus.contains(*t)).count() as f32;
+    (hits / (qtokens.len() as f32).sqrt()).clamp(0.0, 1.0)
+}
+
+fn normalize_tokens(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in raw.to_ascii_lowercase().chars() {
+        if ch.is_alphanumeric() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            out.push(cur.clone());
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn eq_ci(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+fn active_projects_overlap(query_projects: &HashSet<&str>, memory: &MemoryRecord) -> bool {
+    if memory.projects.is_empty() {
+        return true;
+    }
+    if query_projects.is_empty() {
+        return true;
+    }
+    memory
+        .projects
+        .iter()
+        .any(|p| query_projects.contains(p.as_str()))
+}
+
+fn relevance_combine(
+    memory_type: &MemoryType,
+    semantic_like: f32,
+    lexical: f32,
+    applies: f32,
+    importance: f32,
+) -> f32 {
+    let importance_norm = importance.clamp(0.0, 1.0);
+    match memory_type {
+        MemoryType::Pattern => {
+            semantic_like * 0.35_f32
+                + applies * 0.35_f32
+                + importance_norm * 0.2_f32
+                + lexical * 0.1_f32
+        }
+        MemoryType::Interaction => {
+            semantic_like * 0.55_f32 + lexical * 0.25_f32 + importance_norm * 0.2_f32
+        }
+        MemoryType::Fact => semantic_like * 0.5_f32 + lexical * 0.2_f32 + importance_norm * 0.3_f32,
+        MemoryType::Artifact => {
+            semantic_like * 0.45_f32 + lexical * 0.25_f32 + importance_norm * 0.3_f32
+        }
+    }
+}
+
+fn filter_and_precursor_logs(
+    query: &RetrievalQuery,
+    memories: &[MemoryRecord],
+    sim: &HashMap<Uuid, f32>,
+    _explicit_voice: Option<ExplicitVoice>,
+    retrieval_query_id: Uuid,
+    session_id: Option<Uuid>,
+    superseded: &HashSet<Uuid>,
+    hide_non_stable: bool,
+) -> Result<(Vec<ScoredMemory>, Vec<RetrievalLogEntry>), JarvisMemoryError> {
+    let anchor = query.temporal_anchor;
+
+    let question = format!(
+        "{} {}",
+        query.embedding_source_text.trim(),
+        query.explicit_instruction.clone().unwrap_or_default()
+    );
+
+    let qh: HashSet<&str> = query.active_projects.iter().map(|x| x.as_str()).collect();
+    let mut logs = Vec::new();
+    let mut out = Vec::new();
+
+    for memory in memories {
+        if !memory.active_at(anchor) {
+            logs.push(RetrievalLogEntry {
+                retrieval_query_id,
+                session_id,
+                memory_id: Some(memory.id),
+                action: "filtered_temporal".into(),
+                scores_json: serde_json::json!({}),
+            });
+            continue;
+        }
+
+        if superseded.contains(&memory.id) {
+            logs.push(RetrievalLogEntry {
+                retrieval_query_id,
+                session_id,
+                memory_id: Some(memory.id),
+                action: "filtered_superseded_successor_exists".into(),
+                scores_json: serde_json::json!({}),
+            });
+            continue;
+        }
+
+        if hide_non_stable
+            && matches!(
+                memory.state,
+                MemoryState::Contested | MemoryState::Restructuring,
+            )
+        {
+            logs.push(RetrievalLogEntry {
+                retrieval_query_id,
+                session_id,
+                memory_id: Some(memory.id),
+                action: "filtered_memory_state".into(),
+                scores_json: serde_json::json!({"state": memory.state.as_str()}),
+            });
+            continue;
+        }
+
+        match memory.memory_type {
+            MemoryType::Fact | MemoryType::Artifact => {
+                if let Some(dm) = &query.topic_domain {
+                    let dm_ok = memory
+                        .domain
+                        .as_deref()
+                        .map(|x| eq_ci(dm, x))
+                        .unwrap_or(false);
+                    let pj = memory
+                        .projects
+                        .iter()
+                        .any(|p| qh.iter().copied().any(|qp| eq_ci(qp, p)));
+                    if !dm_ok && !pj {
+                        logs.push(RetrievalLogEntry {
+                            retrieval_query_id,
+                            session_id,
+                            memory_id: Some(memory.id),
+                            action: "filtered_fact_domain".into(),
+                            scores_json: serde_json::json!({"wanted": dm}),
+                        });
+                        continue;
+                    }
+                }
+                if !active_projects_overlap(&qh, memory) && !memory.projects.is_empty() {
+                    logs.push(RetrievalLogEntry {
+                        retrieval_query_id,
+                        session_id,
+                        memory_id: Some(memory.id),
+                        action: "filtered_fact_projects".into(),
+                        scores_json: serde_json::json!({}),
+                    });
+                    continue;
+                }
+            }
+            MemoryType::Interaction => {
+                let blob = memory.summary.clone().unwrap_or_default() + " " + &memory.content;
+                let lex = lexical_overlap(&question, &blob);
+                let proj = active_projects_overlap(&qh, memory);
+                if lex < 0.06 && !proj {
+                    logs.push(RetrievalLogEntry {
+                        retrieval_query_id,
+                        session_id,
+                        memory_id: Some(memory.id),
+                        action: "filtered_interaction_signal".into(),
+                        scores_json: serde_json::json!({"lex": lex}),
+                    });
+                    continue;
+                }
+            }
+            MemoryType::Pattern => {
+                let ctx = applies_score(memory, query);
+                if ctx < 0.12 && memory.applies_when.is_some() {
+                    logs.push(RetrievalLogEntry {
+                        retrieval_query_id,
+                        session_id,
+                        memory_id: Some(memory.id),
+                        action: "filtered_pattern_context".into(),
+                        scores_json: serde_json::json!({"match": ctx}),
+                    });
+                    continue;
+                }
+            }
+        }
+
+        let blob = memory.summary.clone().unwrap_or_default() + " " + &memory.content;
+        let lex = lexical_overlap(&question, &blob);
+        let mut semantic = sim
+            .get(&memory.id)
+            .copied()
+            .unwrap_or_else(|| lex * 0.55_f32);
+        semantic = semantic.clamp(0.0, 1.0);
+
+        let applies = applies_score(memory, query);
+        let rel = relevance_combine(
+            &memory.memory_type,
+            semantic,
+            lex,
+            applies,
+            memory.importance,
+        );
+
+        out.push(ScoredMemory {
+            similarity: semantic,
+            relevance: rel,
+            memory: memory.clone(),
+        });
+    }
+
+    Ok((out, logs))
+}
+
+fn grouping_key_pattern(m: &MemoryRecord) -> String {
+    let dom = m.domain.clone().unwrap_or_default();
+    let pref = m
+        .applies_when
+        .as_ref()
+        .and_then(|x| x.preference_group.clone())
+        .unwrap_or_default();
+    format!("{dom}:{pref}")
+}
+
+fn recency_stamp(sm: &ScoredMemory) -> i64 {
+    sm.memory
+        .last_reinforced
+        .map(|d| d.timestamp())
+        .unwrap_or_else(|| sm.memory.updated_at.timestamp())
+}
+
+fn pattern_rank_cmp(
+    a: &ScoredMemory,
+    b: &ScoredMemory,
+    explicit: Option<&ExplicitVoice>,
+    query: &RetrievalQuery,
+) -> std::cmp::Ordering {
+    let boost = |sm: &ScoredMemory| {
+        explicit
+            .map(|v| aligns_explicit_voice(v, sm))
+            .unwrap_or(false)
+    };
+    boost(b)
+        .cmp(&boost(a))
+        .then_with(|| {
+            applies_score(&b.memory, query)
+                .partial_cmp(&applies_score(&a.memory, query))
+                .unwrap()
+        })
+        .then_with(|| b.relevance.partial_cmp(&a.relevance).unwrap())
+        .then_with(|| recency_stamp(b).cmp(&recency_stamp(a)))
+        .then_with(|| b.memory.id.cmp(&a.memory.id))
+}
+
+pub fn reconcile_pattern_preferences(
+    query: &RetrievalQuery,
+    prior_explicit_voice: Option<ExplicitVoice>,
+    ranked: Vec<ScoredMemory>,
+    retrieval_query_id: Uuid,
+    session_id: Option<Uuid>,
+    logs: &mut Vec<RetrievalLogEntry>,
+) -> Result<Vec<ScoredMemory>, JarvisMemoryError> {
+    let explicit = derive_explicit_voice(query).or(prior_explicit_voice);
+
+    let mut patterns = Vec::<ScoredMemory>::new();
+    let mut remainder = Vec::<ScoredMemory>::new();
+    for sm in ranked {
+        if matches!(sm.memory.memory_type, MemoryType::Pattern) {
+            patterns.push(sm);
+        } else {
+            remainder.push(sm);
+        }
+    }
+
+    let mut keyed: HashMap<String, Vec<ScoredMemory>> = HashMap::new();
+    for sm in patterns {
+        keyed
+            .entry(grouping_key_pattern(&sm.memory))
+            .or_default()
+            .push(sm);
+    }
+
+    let mut winners = Vec::<ScoredMemory>::new();
+    for (key, mut cluster) in keyed {
+        cluster.sort_by(|a, b| pattern_rank_cmp(a, b, explicit.as_ref(), query));
+
+        let best = cluster.first().cloned().unwrap();
+
+        winners.push(best.clone());
+
+        for loser in cluster.into_iter().skip(1) {
+            logs.push(RetrievalLogEntry {
+                retrieval_query_id,
+                session_id,
+                memory_id: Some(loser.memory.id),
+                action: format!("filtered_pattern_conflict:{key}"),
+                scores_json: serde_json::json!({"winner": best.memory.id.to_string()}),
+            });
+        }
+    }
+
+    remainder.extend(winners);
+
+    remainder.sort_by(|a, b| {
+        let pa = bucket_priority(&a.memory.memory_type);
+        let pb = bucket_priority(&b.memory.memory_type);
+        pa.cmp(&pb)
+            .then_with(|| {
+                b.relevance
+                    .partial_cmp(&a.relevance)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
+                b.similarity
+                    .partial_cmp(&a.similarity)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| b.memory.id.cmp(&a.memory.id))
+    });
+
+    Ok(remainder)
+}
+
+pub fn prioritize_within_budget(
+    candidates: &[ScoredMemory],
+    max_items: usize,
+) -> Vec<ScoredMemory> {
+    let mut v = candidates.to_vec();
+    v.sort_by(|a, b| {
+        let pa = bucket_priority(&a.memory.memory_type);
+        let pb = bucket_priority(&b.memory.memory_type);
+        pa.cmp(&pb)
+            .then_with(|| {
+                b.relevance
+                    .partial_cmp(&a.relevance)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
+                b.similarity
+                    .partial_cmp(&a.similarity)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| b.memory.updated_at.cmp(&a.memory.updated_at))
+            .then_with(|| a.memory.id.cmp(&b.memory.id))
+    });
+    v.truncate(max_items);
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    #[test]
+    fn lexical_overlap_scoring() {
+        let s = lexical_overlap(
+            "rust loom memory architecture",
+            "we discussed loom memory rust",
+        );
+        assert!(s > 0.35);
+    }
+
+    #[test]
+    fn pattern_conflict_prefers_explicit_alignment() {
+        let qid = Uuid::new_v4();
+
+        let p1 = MemoryRecord {
+            id: Uuid::new_v4(),
+            content: "User prefers terse answers in execution mode".into(),
+            summary: None,
+            memory_type: MemoryType::Pattern,
+            valid_from: Utc::now(),
+            valid_until: None,
+            confidence: 0.9,
+            importance: 0.7,
+            applies_when: None,
+            projects: vec![],
+            domain: Some("style".into()),
+            supersedes_id: None,
+            retrieval_count: 0,
+            last_reinforced: None,
+            state: crate::memory::MemoryState::Stable,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let p2 = MemoryRecord {
+            id: Uuid::new_v4(),
+            content: "User prefers long detailed explorations".into(),
+            summary: None,
+            memory_type: MemoryType::Pattern,
+            valid_from: Utc::now(),
+            valid_until: None,
+            confidence: 0.88,
+            importance: 0.72,
+            applies_when: None,
+            projects: vec![],
+            domain: Some("style".into()),
+            supersedes_id: None,
+            retrieval_count: 0,
+            last_reinforced: None,
+            state: crate::memory::MemoryState::Stable,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let sm1 = ScoredMemory {
+            memory: p1.clone(),
+            similarity: 0.9,
+            relevance: 0.8,
+        };
+        let sm2 = ScoredMemory {
+            memory: p2,
+            similarity: 0.9,
+            relevance: 0.8,
+        };
+
+        let qr = RetrievalQuery {
+            query_vector: vec![],
+            embedding_source_text: "loom".into(),
+            temporal_anchor: Utc::now(),
+            mode: None,
+            topic_domain: None,
+            active_projects: vec![],
+            active_goal_ids: vec![],
+            explicit_instruction: Some("give me something concise".into()),
+            pattern_conflict_delta_threshold: 0.08,
+        };
+
+        let mut logs = vec![];
+        let merged =
+            reconcile_pattern_preferences(&qr, None, vec![sm1, sm2], qid, None, &mut logs).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].memory.content.contains("terse"));
+
+        assert!(logs
+            .iter()
+            .any(|l| l.action.starts_with("filtered_pattern_conflict")));
+    }
+
+    #[test]
+    fn budget_orders_pattern_before_fact() {
+        use chrono::Utc;
+
+        let fact = MemoryRecord {
+            id: Uuid::new_v4(),
+            content: "Postgres stores memories".into(),
+            summary: None,
+            memory_type: MemoryType::Fact,
+            valid_from: Utc::now(),
+            valid_until: None,
+            confidence: 1.0,
+            importance: 0.9,
+            applies_when: None,
+            projects: vec![],
+            domain: Some("infra".into()),
+            supersedes_id: None,
+            retrieval_count: 0,
+            last_reinforced: None,
+            state: crate::memory::MemoryState::Stable,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let pat = MemoryRecord {
+            id: Uuid::new_v4(),
+            content: "Prefer concise summaries".into(),
+            summary: None,
+            memory_type: MemoryType::Pattern,
+            valid_from: Utc::now(),
+            valid_until: None,
+            confidence: 0.85,
+            importance: 0.65,
+            applies_when: None,
+            projects: vec![],
+            domain: Some("style".into()),
+            supersedes_id: None,
+            retrieval_count: 0,
+            last_reinforced: None,
+            state: crate::memory::MemoryState::Stable,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let sm_fact = ScoredMemory {
+            memory: fact,
+            similarity: 0.9,
+            relevance: 0.95,
+        };
+        let sm_pat = ScoredMemory {
+            memory: pat,
+            similarity: 0.8,
+            relevance: 0.5,
+        };
+
+        let out = prioritize_within_budget(&[sm_fact, sm_pat], 16);
+        assert_eq!(out[0].memory.memory_type, MemoryType::Pattern);
+    }
+
+    #[test]
+    fn sorts_goals_to_match_query_order() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let c = Uuid::new_v4();
+        let now = Utc::now();
+        let mk = |id: Uuid| GoalRecord {
+            id,
+            statement: String::new(),
+            goal_type: "task".into(),
+            status: "active".into(),
+            confidence: 1.0,
+            derived_from: vec![],
+            created_at: now,
+            updated_at: now,
+        };
+        let shuffled = vec![mk(b), mk(a), mk(c)];
+        let order = &[a, c, b];
+        let sorted = sort_goals_by_query_order(shuffled, order);
+        assert_eq!(sorted[0].id, a);
+        assert_eq!(sorted[1].id, c);
+        assert_eq!(sorted[2].id, b);
+    }
+
+    #[test]
+    fn filter_drops_superseded_candidate() {
+        let old_id = Uuid::new_v4();
+        let rec = stub_memory(old_id, MemoryType::Fact, MemoryState::Stable);
+        let mut superseded = HashSet::new();
+        superseded.insert(old_id);
+        let qr = stub_retrieval_query();
+        let (_out, logs) = filter_and_precursor_logs(
+            &qr,
+            &[rec],
+            &HashMap::new(),
+            None,
+            Uuid::new_v4(),
+            None,
+            &superseded,
+            false,
+        )
+        .unwrap();
+        assert!(_out.is_empty());
+        assert!(logs
+            .iter()
+            .any(|l| l.action == "filtered_superseded_successor_exists"),);
+    }
+
+    #[test]
+    fn filter_drops_non_stable_when_hiding_enabled() {
+        let mid = Uuid::new_v4();
+        let contested = stub_memory(mid, MemoryType::Fact, MemoryState::Contested);
+        let qr = stub_retrieval_query();
+        let (out_hide, _) = filter_and_precursor_logs(
+            &qr,
+            &[contested.clone()],
+            &HashMap::new(),
+            None,
+            Uuid::new_v4(),
+            None,
+            &HashSet::new(),
+            true,
+        )
+        .unwrap();
+        assert!(out_hide.is_empty());
+
+        let (out_show, _) = filter_and_precursor_logs(
+            &qr,
+            &[contested],
+            &HashMap::new(),
+            None,
+            Uuid::new_v4(),
+            None,
+            &HashSet::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(out_show.len(), 1);
+    }
+
+    #[test]
+    fn goals_cache_envelope_roundtrip() {
+        let now = Utc::now();
+        let gid = Uuid::new_v4();
+        let g = GoalRecord {
+            id: gid,
+            statement: "x".into(),
+            goal_type: "task".into(),
+            status: "active".into(),
+            confidence: 1.0,
+            derived_from: vec![],
+            created_at: now,
+            updated_at: now,
+        };
+        let env = GoalsCacheEnvelope {
+            goals: vec![g.clone()],
+        };
+        let v = serde_json::to_value(&env).unwrap();
+        let back: GoalsCacheEnvelope = serde_json::from_value(v).unwrap();
+        assert_eq!(back.goals[0].id, g.id);
+    }
+
+    #[test]
+    fn pick_contradiction_winner_prefers_higher_relevance() {
+        let now = Utc::now();
+        let ma = stub_memory(Uuid::new_v4(), MemoryType::Fact, MemoryState::Stable);
+        let mut mb = stub_memory(Uuid::new_v4(), MemoryType::Fact, MemoryState::Stable);
+        mb.updated_at = now;
+        let sm_high = ScoredMemory {
+            memory: ma.clone(),
+            similarity: 0.5,
+            relevance: 0.9,
+        };
+        let sm_low = ScoredMemory {
+            memory: mb.clone(),
+            similarity: 0.95,
+            relevance: 0.2,
+        };
+        let (w, _) = pick_contradiction_winner_pair(&sm_high, &sm_low);
+        assert_eq!(w.memory.id, ma.id);
+    }
+
+    #[test]
+    fn apply_contradiction_pair_drops_inferior_candidate() {
+        let qa = stub_memory(Uuid::new_v4(), MemoryType::Fact, MemoryState::Stable);
+        let qb = stub_memory(Uuid::new_v4(), MemoryType::Fact, MemoryState::Stable);
+        let sm_a = ScoredMemory {
+            memory: qa.clone(),
+            similarity: 0.5,
+            relevance: 0.99,
+        };
+        let sm_b = ScoredMemory {
+            memory: qb.clone(),
+            similarity: 0.5,
+            relevance: 0.1,
+        };
+
+        let c = ContradictionRecord {
+            id: Uuid::new_v4(),
+            memory_a_id: qa.id,
+            memory_b_id: qb.id,
+            domain: "test".into(),
+            state: "active".into(),
+            resolution: None,
+            detected_at: Utc::now(),
+            resolved_at: None,
+        };
+        let mut logs = vec![];
+        let merged = apply_active_contradiction_resolution(
+            vec![sm_a.clone(), sm_b],
+            &[c.clone()],
+            Uuid::new_v4(),
+            None,
+            &mut logs,
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].memory.id, qa.id);
+        assert!(logs
+            .iter()
+            .any(|l| l.action == "filtered_active_contradiction" && l.memory_id == Some(qb.id)),);
+
+        let mut logs_partial = vec![];
+        apply_active_contradiction_resolution(
+            vec![sm_a],
+            &[c],
+            Uuid::new_v4(),
+            None,
+            &mut logs_partial,
+        );
+        assert!(logs_partial
+            .iter()
+            .any(|l| l.action == "contradiction_tension_single_side"),);
+    }
+
+    fn stub_retrieval_query() -> RetrievalQuery {
+        RetrievalQuery {
+            query_vector: vec![],
+            embedding_source_text: String::new(),
+            temporal_anchor: Utc::now(),
+            mode: None,
+            topic_domain: None,
+            active_projects: vec![],
+            active_goal_ids: vec![],
+            explicit_instruction: None,
+            pattern_conflict_delta_threshold: 0.08,
+        }
+    }
+
+    fn stub_memory(id: Uuid, memory_type: MemoryType, state: MemoryState) -> MemoryRecord {
+        MemoryRecord {
+            id,
+            content: "body".into(),
+            summary: None,
+            memory_type,
+            valid_from: Utc::now(),
+            valid_until: None,
+            confidence: 0.9,
+            importance: 0.8,
+            applies_when: None,
+            projects: vec![],
+            domain: None,
+            supersedes_id: None,
+            retrieval_count: 0,
+            last_reinforced: None,
+            state,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+}
