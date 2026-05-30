@@ -67,6 +67,7 @@ flowchart TD
 
 ## Open Decisions
 
+- **Loki + Jarvis v1:** single-user memory (no `user_id` partition in Loki turns); Redis goal pins + Postgres latest-active fallback; **`loom_client`** in Jarvis is deferred.
 - Whether `j.a.r.v.i.s` starts as a standalone crate, a workspace member, or a
   service crate plus shared library crates.
 - Whether the existing Loom Matrix assistant is migrated into Jarvis, left as a

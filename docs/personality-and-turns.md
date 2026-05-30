@@ -74,18 +74,18 @@ Rust library helper for markdown covering step **4** (ranked memories, optional 
 
 ## Runtime mapping (loom / superglue today)
 
-Orchestration is split between crates until a native Jarvis turn loop replaces the shim:
+Orchestration is **Loki-first**: the interactive harness lives in **`loom`** (CLI, gRPC, Matrix assistant); the **`jarvis`** crate remains the memory SSOT (Postgres + optional Redis/Qdrant). A future **`loom_client`** inside Jarvis is optional follow-up—not required for prefetch.
 
 | Spec layer | Where it lives |
 | --- | --- |
-| Stable character | `jarvis::persona::STABLE_CHARACTER`; **loom**: `compose_loki_jarvis_persona()` + **`loki_agent_spec().compile_system_prompt()`** |
-| User profile (stored) | `UserProfileVersion` inside **`format_retrieval_output_markdown`** retrieval bundle |
-| Mode modifier | Callers emit a short prose block from **`RetrievalQuery.mode`** (Phase B finale does this before the memory markdown) |
-| Memory + hydrated goals | **`format_retrieval_output_markdown`** |
-| Restructuring | Demo placeholder Markdown section (`_(inactive)_`) when no restructuring state attached |
-| Recent turns | **`superglue::chat::Conversation`** — **`push_*` / `with_messages`**; Phase B **`LOKI_JARVIS_HISTORY_JSON`**; interactive Loki also builds **`conversation_context_snapshot`** (`loom/src/loki_chat.rs`) for tool-session context |
-
-Duplicate the same conversational turns in **`system_prompt`** and **`Conversation.messages`** only when instrumentation requires it—they can drift apart.
+| Stable character | `jarvis::persona::STABLE_CHARACTER`; **loom**: `compose_loki_jarvis_persona()` + **`loki_agent_spec().compile_system_prompt()`** (persona-only base; tooling appendix rebuilt per turn) |
+| Registered tools appendix | **`loki_registered_tools_prompt_appendix`** merged into **`system_prompt` every turn |
+| Mode modifier | **`LOKI_JARVIS_MODE_DEFAULT`** (v1 **`execution`**) emitted as **`## Mode modifier`** ahead of prefetch markdown |
+| User profile + memory + hydrated goals | **`JarvisMemoryFacade.prefetch_turn`** → **`format_retrieval_output_markdown`** when **`JARVIS_DATABASE_URL`** is set |
+| Conditional “prefetch hint” Agent block | **`JARVIS_PREFETCH_HINT_MARKDOWN`** appended only when the prefetch bundle is **substantive** (avoid lying when DB is unset/degraded-empty) |
+| Restructuring / degraded | **`restructuring_supplement_md`** after memory markdown when flags apply |
+| Recent turns | **`conversation_markdown_snapshot`** from **`Conversation.messages`** (tail) appended under **`## Recent conversation`** in **`system_prompt`**; Matrix never duplicates this into the synced message body |
+| Tool / prefetch alignment | **`loki_tool_session`** carries **`session_id`** + markdown context; prefetch correlation UUID aligns with **`jarvis_*`** reinforcement |
 
 Explicit current instructions are part of the current input and can shape style
 inside stable-character bounds.

@@ -629,6 +629,26 @@ impl JarvisMemoryStore for PostgresMemoryStore {
         Ok(rows.into_iter().map(|r| r.into_record()).collect())
     }
 
+    async fn fetch_latest_active_goals(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<GoalRecord>, JarvisMemoryError> {
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query_as::<_, GoalSqlRow>(
+            r#"SELECT id, statement, goal_type, status, confidence, derived_from, created_at, updated_at
+                     FROM goals
+                     WHERE LOWER(status) = 'active'
+                     ORDER BY updated_at DESC
+                     LIMIT $1"#,
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|r| r.into_record()).collect())
+    }
+
     async fn superseded_targets_among_ids(
         &self,
         ids: &[Uuid],

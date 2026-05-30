@@ -65,6 +65,12 @@ pub trait JarvisMemoryStore: Send + Sync {
         ids: &[Uuid],
     ) -> Result<Vec<GoalRecord>, JarvisMemoryError>;
 
+    /// Most recently updated **`active`** goals (no id filter); used when no session-pinned subset exists.
+    async fn fetch_latest_active_goals(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<GoalRecord>, JarvisMemoryError>;
+
     /// Memory ids inside `ids` such that another row has `supersedes_id = that id`.
     async fn superseded_targets_among_ids(
         &self,

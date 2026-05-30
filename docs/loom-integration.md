@@ -163,12 +163,17 @@ turn result, not data loss.
 
 Jarvis persistence is **not** the same as Loom’s **`LOOM_POSTGRES_URL`** pool: Loom runs its own migrations under `loom/migrations`, while Jarvis runs `j.a.r.v.i.s` migrations. You can use one Postgres server with **two databases** (e.g. `loom` and `jarvis`) to avoid `_sqlx_migrations` clashes, or separate URLs entirely.
 
+**Direction:** **Loki** (CLI, gRPC, Matrix assistant) is the canonical interactive surface; **`jarvis`** is the memory library (retrieval, reinforcement, storage). Loki calls into Jarvis for reads/writes; shipping **`loom_client`** as a separate Jarvis→Loom adapter remains follow-up work.
+
+**Automatic prefetch** — When **`JARVIS_DATABASE_URL`** is set on the **loom** worker, each Loki turn rebuilds **`ChatOptions.system_prompt`** with a Jarvis retrieval bundle (profile, goals, ranked memories) plus mode/restructuring blocks as documented in [`personality-and-turns.md`](personality-and-turns.md). Without the URL, prefetch is skipped and the model keeps the static merged persona + tooling appendix only.
+
 **Environment**
 
 - **`DATABASE_URL`** — common in Jarvis examples and the **`loom`** demo binary `loki_jarvis_memory_turn` (must point at the Jarvis schema).
 - **`JARVIS_DATABASE_URL`** — preferred for the **loom** worker when registering Loki tools: when set, superglue tools **`jarvis_retrieve`** / **`jarvis_reinforce`** are registered at startup (**`loom` links `jarvis` by default**; connect failures are logged; tools skipped).
 - **`OPENAI_API_KEY`** / **`OPENAI_BASE_URL`** — required for superglue completions (same as Loki chat).
-- Optional: **`REDIS_URL`**, **`QDRANT_URL`**, **`QDRANT_COLLECTION`**, **`QDRANT_DIMS`**, **`QDRANT_API_KEY`** — aligned with **`examples/agent_scenario_demo.rs`** in this crate.
+- Optional: **`REDIS_URL`**, pinned goals **`loki:jarvis:goals:{session_id}`**, **`QDRANT_URL`**, **`QDRANT_COLLECTION`**, **`QDRANT_DIMS`**, **`QDRANT_API_KEY`** — aligned with **`examples/agent_scenario_demo.rs`** in this crate.
+- Loki-side tuning: **`LOKI_JARVIS_EMBEDDER`**, **`LOKI_JARVIS_MODE_DEFAULT`**, **`JARVIS_LOKI_GOAL_LIMIT`**, **`LOKI_JARVIS_AUTO_REINFORCE`**, **`LOKI_JARVIS_MEMORY_MD_MAX_CHARS`** — see **`loom/README.md`**.
 
 **Demo:** `j.a.r.v.i.s`: `cargo run --example agent_scenario_demo --features scenario-harness` (implementation: `jarvis::scenario_harness`). From `loom/`, `cargo run --example loki_jarvis_memory_turn --features jarvis-example` runs that harness plus an optional superglue finale; see **`loom/README.md`**.
 
