@@ -1,0 +1,36 @@
+---
+description: Jarvis Rust memory pipeline — retrieval order, sqlx, integration tests
+globs: "**/*.rs"
+alwaysApply: false
+---
+
+# Jarvis Rust conventions
+
+## Retrieval pipeline order
+
+1. Semantic hints (Qdrant when feature enabled)
+2. Redis hot hints
+3. Lexical fallback
+4. Budget assembly + conflict resolution
+
+Preserve this ordering unless ADR/docs explicitly change it.
+
+## Storage backends
+
+- Postgres: primary durable store (`storage/postgres.rs`)
+- Redis: hints and warm-path caches
+- Qdrant: optional vector index; use `NoopVectorIndex` in tests without Qdrant
+
+## Errors and migrations
+
+- `thiserror` for public error types.
+- New schema → sqlx migration in `migrations/`, never ad-hoc DDL in app code.
+
+## Tests
+
+- `tests/integration_memory.rs` and similar need Docker Postgres/Qdrant.
+- Default `#[ignore]` — run with explicit flags when infra is up.
+
+## Reinforcement
+
+- `reinforce_pathway` updates importance and successor rows — keep idempotent where documented.

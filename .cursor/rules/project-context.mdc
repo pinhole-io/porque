@@ -1,0 +1,37 @@
+---
+description: Jarvis memory layer — boundaries with Loom, persona SSOT, features
+alwaysApply: true
+---
+
+# j.a.r.v.i.s (crate: `jarvis`)
+
+Personal intelligence / memory layer at `projects/j.a.r.v.i.s/`.
+
+## Boundary with Loom
+
+| Jarvis | Loom |
+|--------|------|
+| What, why, who, when | How (agents, tools, workflows) |
+| Memory, persona, retrieval | Restate orchestration, Sandy execution |
+
+Do **not** add plugin systems, workflow engines, or agent runners here.
+
+## Postgres
+
+- Use a **separate database** from Loom (`JARVIS_DATABASE_URL` vs `LOOM_POSTGRES_URL`).
+- Never share `_sqlx_migrations` with `projects/loom/migrations`.
+- Migrations live in `migrations/`; run via `jarvis::run_memory_migrations` or sqlx.
+
+## Persona SSOT
+
+- Source: `prompts/stable_character.md`
+- Code: `jarvis::persona::STABLE_CHARACTER`
+
+## Features
+
+- `qdrant` (default) — semantic index via Qdrant
+- `scenario-harness` — scripted multi-turn demos with loom
+
+## Docs
+
+- `docs/architecture.md`, `docs/loom-integration.md`, `docs/memory-runbook.md`
