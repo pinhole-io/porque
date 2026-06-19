@@ -1,1 +1,25 @@
-target/
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Secrets and local env (use .env.example for documented defaults)
+.env
+.env.*
+!.env.example
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE / editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs and temp files
+*.log
+logs/
+tmp/

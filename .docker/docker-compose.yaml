@@ -1,0 +1,68 @@
+# Jarvis local dev infrastructure — Postgres, Redis, Qdrant
+#
+# From projects/j.a.r.v.i.s/.docker:
+#   docker compose up -d
+#   docker compose ps
+#
+# Stop:
+#   docker compose down
+#
+# Host env (matches README / full_stack_demo):
+#   export JARVIS_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/jarvis
+#   export REDIS_URL=redis://127.0.0.1:6379/
+#   export QDRANT_URL=http://127.0.0.1:6334
+#   export QDRANT_COLLECTION=jarvis_mem
+#   export QDRANT_DIMS=1536
+#
+# If monorepo infra is already on :5432 / :6379 / :6333, stop one stack or change host ports below.
+#
+# OpenAI (not in compose):
+#   export OPENAI_API_KEY=sk-...
+#   export JARVIS_TURNS_ENABLED=1
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - jarvis_postgres_data:/var/lib/postgresql/data
+      - ./postgres-init.sh:/docker-entrypoint-initdb.d/postgres-init.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - jarvis_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  # REST dashboard :6333; Jarvis gRPC client uses :6334
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - jarvis_qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
+volumes:
+  jarvis_postgres_data:
+  jarvis_redis_data:
+  jarvis_qdrant_data:

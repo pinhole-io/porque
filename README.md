@@ -1,8 +1,6 @@
 # j.a.r.v.i.s
 
-Rust library for **Jarvis memory**: durable state in Postgres, optional Redis hot hints and warm-path caches, pluggable semantic search (Qdrant by default), deterministic retrieval over facts / interactions / patterns, reinforcement, and index outbox draining.
-
-Jarvis is the personal intelligence layer in [thestack](../): it owns identity, memory, profile, goals, retrieval, and conversation policy. Execution (agents, tools, workflows) stays in [Loom](../loom/).
+Standalone personal intelligence system: durable memory, turn harness, HTTP API, consolidation, and optional analytics. Execution of external agents/tools stays out of scope — Jarvis owns identity, memory, profile, goals, retrieval, and conversation policy.
 
 **MSRV:** Rust 1.75 (`rust-version` in `Cargo.toml`)
 
@@ -15,134 +13,173 @@ Jarvis is the personal intelligence layer in [thestack](../): it owns identity, 
 | Reinforcement | Implemented — `reinforce_pathway` updates importance and successor rows |
 | Vector index | Implemented behind `MemoryVectorIndex` — `QdrantMemoryIndex` (default feature) or `NoopVectorIndex` |
 | Stable character | Implemented — `jarvis::persona::STABLE_CHARACTER` from `prompts/stable_character.md` |
-| Loom integration | Partial — memory + persona wired into Loki chat; full `loom_client` deferred |
-| Turn harness / transport / service binary | Roadmap — see [docs/implementation-roadmap.md](docs/implementation-roadmap.md) |
-
-## Boundary with Loom
-
-Jarvis decides **what, why, who, and when**. Loom decides **how** (agent execution, tool runs, durable workflows).
-
-```text
-User input → Jarvis (memory, profile, retrieval, judgment)
-                    ↓
-              Loom (Restate, HTTP, Loki gRPC, Sandy tools)
-```
-
-See [docs/architecture.md](docs/architecture.md) and [docs/loom-integration.md](docs/loom-integration.md).
+| HTTP service (`jarvisd`) | Implemented — sessions, turns, feedback, artifacts, admin consolidation |
+| Turn harness | Implemented — mode detection, prompt assembly, superglue LLM, interaction memory writes |
+| Consolidation | Implemented — nightly/weekly jobs, profile candidates, restructuring metrics |
+| Training outbox | Implemented — Postgres outbox; optional ClickHouse drainer (`clickhouse` feature) |
+| Artifacts | Implemented — Postgres metadata + content, HTTP CRUD |
 
 ## Crate layout
 
 ```text
 j.a.r.v.i.s/
-  Cargo.toml              # crate `jarvis`; feature `qdrant` on by default
-  migrations/             # sqlx migrations (memories, edges, contradictions, profile, goals, …)
-  prompts/                # immutable stable character source
+  Cargo.toml              # features: qdrant, server (default), clickhouse, scenario-harness
   src/
-    lib.rs                # run_memory_migrations
-    memory/               # domain types, retrieval, reinforcement, prompt markdown
-    persona.rs            # STABLE_CHARACTER
-    storage/              # Postgres, Redis, Qdrant, outbox, noop backends for tests
-    scenario_harness.rs   # scripted multi-turn demo (feature `scenario-harness`)
-  examples/               # memory_layer_demo, qdrant_bootstrap_demo, agent_scenario_demo, …
-  tests/                  # integration_memory (Postgres, #[ignore] by default)
-  docs/                   # design docs, runbook, roadmap
+    bin/jarvisd.rs        # HTTP service
+    app/                  # AppState wiring
+    transport/http.rs     # embeddable axum router
+    turn/                 # TurnEngine, feedback
+    personality/          # mode detection, PromptHarness
+    llm/                  # superglue wrapper
+    consolidation/        # scheduler, pattern extract, restructuring
+    artifacts/            # artifact store
+    training/             # outbox, eval, optional ClickHouse
+    audit/                # audit events
+    memory/               # retrieval, reinforcement
+    storage/              # Postgres, Redis, Qdrant
+  migrations/             # memory + sessions/turns + artifacts + consolidation + training
+  tests/                  # integration + evaluation fixtures
+  docs/
 ```
 
 ## Prerequisites
 
-From the monorepo root, start shared infra:
+From the monorepo root:
 
 ```bash
 docker compose --profile infra up -d
 ```
 
-That brings up Postgres (with a `jarvis` database via [scripts/postgres-init.sh](../scripts/postgres-init.sh)), Redis, and Qdrant (REST `:6333`, gRPC `:6334`).
+Use a **dedicated Jarvis database** (`JARVIS_DATABASE_URL` or `DATABASE_URL`).
 
-Use a **dedicated Jarvis database** — not Loom’s — so `_sqlx_migrations` does not collide between crates.
-
-## Quick start
+## Quick start — HTTP service
 
 ```bash
 cd j.a.r.v.i.s
-export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/jarvis
+export JARVIS_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/jarvis
+export OPENAI_API_KEY=sk-...
+export JARVIS_TURNS_ENABLED=1
 
-cargo test
-cargo run --example memory_layer_demo
+cargo run --bin jarvisd
 ```
 
-Optional:
+Create a session and run a turn:
 
 ```bash
-export REDIS_URL=redis://127.0.0.1:6379/
-export QDRANT_URL=http://127.0.0.1:6334
-export QDRANT_COLLECTION=jarvis_mem_demo
-export QDRANT_DIMS=4
+SESSION=$(curl -s -X POST http://127.0.0.1:8080/v1/sessions -H 'Content-Type: application/json' -d '{}' | jq -r .session_id)
+curl -s -X POST "http://127.0.0.1:8080/v1/sessions/$SESSION/turns" \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"What is Jarvis?"}' | jq .
 ```
 
-Run migrations from your app (same pattern as Loom):
+Health:
+
+```bash
+curl -s http://127.0.0.1:8080/health
+curl -s http://127.0.0.1:8080/ready
+```
+
+## Quick start — full demo (recommended E2E)
+
+Single in-process run through memory, turns, feedback, audit, artifacts, consolidation, and training outbox:
+
+```bash
+cd j.a.r.v.i.s
+export JARVIS_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/jarvis
+export OPENAI_API_KEY=sk-...
+export JARVIS_TURNS_ENABLED=1
+
+cargo run --example full_stack_demo
+```
+
+## Embed in another Rust project
+
+Depend on the `jarvis` crate (path or published). Memory-only:
+
+```toml
+jarvis = { path = "../j.a.r.v.i.s", default-features = false, features = ["qdrant"] }
+```
+
+Full turn engine + HTTP router:
+
+```toml
+jarvis = { path = "../j.a.r.v.i.s" }
+```
 
 ```rust
-jarvis::run_memory_migrations(&pool).await?;
+use std::sync::Arc;
+use jarvis::app::AppState;
+use jarvis::config::JarvisConfig;
+use jarvis::transport::http;
+
+let config = JarvisConfig::from_env()?;
+let state = Arc::new(AppState::build(config).await?);
+let router = http::router(state);
+// mount `router` in your axum app
 ```
 
-### Cargo features
+In-process turns without HTTP:
+
+```rust
+let state = AppState::build(config).await?;
+let response = state.turn_engine.process_turn(session_id, request).await?;
+```
+
+## Cargo features
 
 | Feature | Default | Purpose |
 | --- | --- | --- |
-| `qdrant` | yes | Pulls in `qdrant-client` and `QdrantMemoryIndex` |
-| `scenario-harness` | no | Scripted multi-turn demo shared with Loom’s `loki_jarvis_memory_turn` example |
+| `qdrant` | yes | Qdrant vector index |
+| `server` | yes | axum, superglue, `jarvisd` binary, turn harness |
+| `clickhouse` | no | Drain training outbox to ClickHouse |
+| `scenario-harness` | no | Scripted multi-turn memory demo |
 
-Minimal build without Qdrant:
+Memory library only:
 
 ```bash
-cargo test --no-default-features
+cargo test --no-default-features --features qdrant
 ```
 
-## Retrieval at a glance
+## Configuration
 
-`MemoryRetriever::retrieve` assembles prompt context:
-
-1. Optional latest **user profile** and **active goals** (Postgres, with optional Redis warm cache)
-2. Optional **semantic** candidate ids (`MemoryVectorIndex::search_similar`)
-3. Optional **Redis hints** (`jarvis:hint:{key}`)
-4. Postgres hydration + **lexical fallback** when sparse
-5. Filter superseded / non-stable rows, score, resolve pattern conflicts and active contradictions
-6. **`prioritize_within_budget`** and persist `retrieval_log`
-
-Returned `RetrievalOutput` includes ranked memory items plus profile and goal snapshots. Format for prompts with `format_retrieval_output_markdown`.
-
-Operational detail: [docs/memory-runbook.md](docs/memory-runbook.md). Design: [docs/memory-system.md](docs/memory-system.md).
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `JARVIS_DATABASE_URL` / `DATABASE_URL` | yes | Postgres (Jarvis schema) |
+| `OPENAI_API_KEY` | for turns | superglue completions |
+| `JARVIS_TURNS_ENABLED` | no (default `1`) | Disable LLM turns when `0` |
+| `JARVIS_BIND_ADDR` | no | Default `127.0.0.1:8080` |
+| `REDIS_URL` | no | Hot hints + warm cache |
+| `QDRANT_URL` | no | Semantic index |
+| `JARVIS_CONSOLIDATION_ENABLED` | no | Background nightly/weekly jobs |
+| `JARVIS_ADMIN_ENABLED` | no | `/v1/admin/*` routes |
+| `CLICKHOUSE_URL` | no | Training log sink (with `clickhouse` feature) |
 
 ## Examples
 
-| Example | Command |
-| --- | --- |
-| Full memory walkthrough | `cargo run --example memory_layer_demo` |
-| Qdrant collection bootstrap | `cargo run --example qdrant_bootstrap_demo` |
-| Offline helpers (no DB) | `cargo run --example offline_helpers_demo` |
-| Scripted scenario harness | `cargo run --example agent_scenario_demo --features scenario-harness` |
+| Example | Command | Needs |
+| --- | --- | --- |
+| **Full stack E2E (recommended)** | `cargo run --example full_stack_demo` | Postgres + `OPENAI_API_KEY` |
+| Memory layer walkthrough | `cargo run --example memory_layer_demo` | Postgres |
+| Qdrant collection bootstrap | `cargo run --example qdrant_bootstrap_demo` | Qdrant |
+| Offline retrieval helpers | `cargo run --example offline_helpers_demo` | nothing |
+| In-process turn harness | `cargo run --example turn_harness_demo` | Postgres + `OPENAI_API_KEY` |
+| Embed HTTP router | `cargo run --example embed_http_demo` | Postgres |
+| Artifact store | `cargo run --example artifact_demo` | Postgres |
+| Consolidation jobs | `cargo run --example consolidation_demo` | Postgres |
+| Mode detection | `cargo run --example mode_detection_demo` | nothing |
+| Prompt assembly (no LLM) | `cargo run --example prompt_assembly_demo` | nothing |
+| Scripted scenario harness | `cargo run --example agent_scenario_demo --features scenario-harness` | Postgres |
 
-## Integration with Loom
+## Optional Loom integration
 
-When **`JARVIS_DATABASE_URL`** is set on the Loom worker, Loki chat prefetches Jarvis memory each turn and merges ranked markdown into the system prompt. **`jarvis_retrieve`** / **`jarvis_reinforce`** tools register when the DB connects.
-
-See [loom/README.md § Jarvis memory](../loom/README.md#jarvis-memory-loki-tools--demo) for env vars (`LOKI_JARVIS_*`, `JARVIS_LOKI_GOAL_LIMIT`, embedder settings, etc.).
-
-One-turn demo from `loom/`:
-
-```bash
-export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/jarvis
-export OPENAI_API_KEY=sk-...
-cargo run --example loki_jarvis_memory_turn --features jarvis-example
-```
+Loom can still call into the memory library (`jarvis_retrieve`, prefetch). That path is optional — Jarvis does not require Loom. See [docs/loom-integration.md](docs/loom-integration.md).
 
 ## Tests
 
 ```bash
-cd j.a.r.v.i.s
 cargo fmt
 cargo test
-cargo test --no-default-features
+cargo test --no-default-features --features qdrant
 ```
 
 Postgres integration (writes to your DB):
@@ -156,14 +193,11 @@ cargo test --test integration_memory -- --ignored --nocapture
 
 | Doc | Topic |
 | --- | --- |
-| [docs/README.md](docs/README.md) | Reading order and repo reality |
-| [docs/architecture.md](docs/architecture.md) | Service boundaries and runtime components |
-| [docs/memory-system.md](docs/memory-system.md) | Memory types, retrieval rules, consolidation |
-| [docs/memory-runbook.md](docs/memory-runbook.md) | **Implemented crate** — APIs, degraded modes, ops |
-| [docs/personality-and-turns.md](docs/personality-and-turns.md) | Prompt assembly and turn lifecycle |
-| [docs/storage-and-ops.md](docs/storage-and-ops.md) | Postgres, Redis, Qdrant, security |
-| [docs/loom-integration.md](docs/loom-integration.md) | How Jarvis calls Loom today |
-| [docs/implementation-roadmap.md](docs/implementation-roadmap.md) | Build phases and acceptance criteria |
+| [docs/README.md](docs/README.md) | Reading order |
+| [docs/architecture.md](docs/architecture.md) | Service boundaries |
+| [docs/memory-runbook.md](docs/memory-runbook.md) | Memory APIs and ops |
+| [docs/personality-and-turns.md](docs/personality-and-turns.md) | Prompt assembly and turns |
+| [docs/implementation-roadmap.md](docs/implementation-roadmap.md) | Original phased plan |
 
 ## License
 

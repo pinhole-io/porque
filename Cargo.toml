@@ -2,31 +2,91 @@
 name = "jarvis"
 version = "0.1.0"
 edition = "2021"
-description = "Jarvis memory layer: Postgres-backed memory, Redis hints, retrieval, reinforcement"
+description = "Jarvis personal intelligence: memory, turns, retrieval, consolidation"
 license = "MIT"
 rust-version = "1.75.0"
 
 [features]
-default = ["qdrant"]
+default = ["qdrant", "server"]
 qdrant = ["dep:qdrant-client"]
+server = [
+    "dep:axum",
+    "dep:superglue",
+    "dep:reqwest",
+    "dep:secrecy",
+    "dep:tower-http",
+    "dep:tracing-subscriber",
+]
+clickhouse = ["dep:clickhouse"]
 # Scripted multi-turn scenario (shared with loom's `loki_jarvis_memory_turn` example).
 scenario-harness = []
+
+[[bin]]
+name = "jarvisd"
+path = "src/bin/jarvisd.rs"
+required-features = ["server"]
 
 [[example]]
 name = "agent_scenario_demo"
 path = "examples/agent_scenario_demo.rs"
 required-features = ["scenario-harness"]
 
+[[example]]
+name = "full_stack_demo"
+path = "examples/full_stack_demo.rs"
+required-features = ["server"]
+
+[[example]]
+name = "turn_harness_demo"
+path = "examples/turn_harness_demo.rs"
+required-features = ["server"]
+
+[[example]]
+name = "embed_http_demo"
+path = "examples/embed_http_demo.rs"
+required-features = ["server"]
+
+[[example]]
+name = "artifact_demo"
+path = "examples/artifact_demo.rs"
+
+[[example]]
+name = "consolidation_demo"
+path = "examples/consolidation_demo.rs"
+
+[[example]]
+name = "mode_detection_demo"
+path = "examples/mode_detection_demo.rs"
+required-features = ["server"]
+
+[[example]]
+name = "prompt_assembly_demo"
+path = "examples/prompt_assembly_demo.rs"
+required-features = ["server"]
+
 [dependencies]
 async-trait = "0.1"
+axum = { version = "0.8", optional = true, default-features = false, features = [
+    "json",
+    "tokio",
+    "http1",
+    "query",
+] }
 chrono = { version = "0.4", default-features = false, features = ["std", "serde", "clock"] }
+clickhouse = { version = "0.13", optional = true, default-features = false, features = ["inserter"] }
 qdrant-client = { version = "1.17", optional = true, default-features = true, features = [
     "serde",
     "uuid",
 ] }
 redis = { version = "0.27", default-features = false, features = ["tokio-comp", "connection-manager"] }
+reqwest = { version = "0.12", optional = true, default-features = false, features = [
+    "json",
+    "rustls-tls",
+] }
+secrecy = { version = "0.10", optional = true, features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = [
     "postgres",
     "runtime-tokio-rustls",
@@ -36,9 +96,12 @@ sqlx = { version = "0.8", default-features = false, features = [
     "migrate",
     "macros",
 ] }
+superglue = { path = "../superglue", optional = true }
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tower-http = { version = "0.6", optional = true, features = ["cors", "trace"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]

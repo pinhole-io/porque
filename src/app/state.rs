@@ -1,0 +1,155 @@
+//! Application state wired for HTTP and embedded use.
+
+use std::sync::Arc;
+
+use sqlx::postgres::PgPoolOptions;
+
+use crate::artifacts::ArtifactStore;
+use crate::config::JarvisConfig;
+use crate::consolidation::spawn_scheduler;
+use crate::embedder::{build_embedder, JarvisEmbedder};
+use crate::llm::LlmClient;
+use crate::storage::{
+    LocalHotCache, LocalWarmBlobCache, MemoryVectorIndex, NoopVectorIndex, PostgresMemoryStore,
+    PostgresTurnStore, TurnStore,
+};
+use crate::turn::{FeedbackHandler, TurnEngine};
+use crate::JarvisError;
+use crate::JarvisMemoryError;
+
+#[cfg(feature = "qdrant")]
+use crate::storage::QdrantMemoryIndex;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: JarvisConfig,
+    pub pool: sqlx::PgPool,
+    pub memory_store: Arc<PostgresMemoryStore>,
+    pub turn_store: Arc<dyn TurnStore>,
+    pub artifact_store: ArtifactStore,
+    pub turn_engine: Arc<TurnEngine>,
+    pub feedback_handler: Arc<FeedbackHandler>,
+}
+
+impl AppState {
+    pub async fn build(config: JarvisConfig) -> Result<Self, JarvisError> {
+        let pool = PgPoolOptions::new()
+            .max_connections(10)
+            .connect(&config.database_url)
+            .await
+            .map_err(|e| JarvisError::Memory(JarvisMemoryError::Database(e)))?;
+
+        crate::run_migrations(&pool)
+            .await
+            .map_err(|e| JarvisError::Memory(JarvisMemoryError::Migrate(e)))?;
+
+        let memory_store = Arc::new(PostgresMemoryStore::new(pool.clone()));
+        let turn_store: Arc<dyn TurnStore> = Arc::new(PostgresTurnStore::new(pool.clone()));
+        let artifact_store = ArtifactStore::new(pool.clone());
+
+        let vector_index: Arc<dyn MemoryVectorIndex> = build_vector_index(&config).await?;
+        let (hot_cache, warm_cache) = build_caches(&config).await?;
+
+        let embedder: Arc<dyn JarvisEmbedder> = build_embedder(
+            &config.embedder_kind,
+            config.qdrant_dims,
+            &config.openai_base_url,
+            config.openai_api_key.as_deref(),
+            &config.embedding_model,
+        );
+
+        let llm = if config.turns_enabled {
+            Some(LlmClient::from_config(&config)?)
+        } else {
+            None
+        };
+
+        let turn_engine = Arc::new(TurnEngine::new(
+            config.clone(),
+            turn_store.clone(),
+            memory_store.clone(),
+            vector_index,
+            hot_cache,
+            warm_cache,
+            embedder,
+            llm,
+        ));
+
+        let feedback_handler = Arc::new(FeedbackHandler::new(
+            turn_store.clone(),
+            memory_store.clone(),
+        ));
+
+        if config.consolidation_enabled {
+            spawn_scheduler(
+                PostgresMemoryStore::new(pool.clone()),
+                pool.clone(),
+            );
+        }
+
+        Ok(Self {
+            config,
+            pool,
+            memory_store,
+            turn_store,
+            artifact_store,
+            turn_engine,
+            feedback_handler,
+        })
+    }
+
+    pub async fn readiness_check(&self) -> Result<(), JarvisError> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .map_err(|e| JarvisError::Memory(JarvisMemoryError::Database(e)))?;
+        Ok(())
+    }
+}
+
+async fn build_vector_index(
+    config: &JarvisConfig,
+) -> Result<Arc<dyn MemoryVectorIndex>, JarvisError> {
+    #[cfg(feature = "qdrant")]
+    if let Some(url) = &config.qdrant_url {
+        let api_key = std::env::var("QDRANT_API_KEY").ok();
+        let idx = QdrantMemoryIndex::connect(
+            url,
+            api_key.as_deref(),
+            &config.qdrant_collection,
+            config.qdrant_dims,
+        )
+        .await
+        .map_err(JarvisError::Memory)?;
+        return Ok(Arc::new(idx));
+    }
+    let _ = config;
+    Ok(Arc::new(NoopVectorIndex::new(config.qdrant_dims)))
+}
+
+async fn build_caches(
+    config: &JarvisConfig,
+) -> Result<
+    (
+        Arc<dyn crate::storage::HotContextCache>,
+        Option<Arc<dyn crate::storage::WarmPathBlobCache>>,
+    ),
+    JarvisError,
+> {
+    if let Some(url) = &config.redis_url {
+        let hot = RedisHotCache::connect(url)
+            .await
+            .map_err(JarvisError::Memory)?;
+        let warm = RedisWarmBlobCache::connect(url)
+            .await
+            .map_err(JarvisError::Memory)?;
+        Ok((Arc::new(hot), Some(Arc::new(warm))))
+    } else {
+        Ok((
+            Arc::new(LocalHotCache::default()),
+            Some(Arc::new(LocalWarmBlobCache::new())),
+        ))
+    }
+}
+
+use crate::storage::{RedisHotCache, RedisWarmBlobCache};

@@ -1,0 +1,163 @@
+//! Full prompt assembly in fixed priority order.
+
+use sha2::{Digest, Sha256};
+
+use crate::memory::{
+    format_retrieval_output_markdown, RetrievalMarkdownConfig, RetrievalOutput,
+};
+use crate::persona::STABLE_CHARACTER;
+use crate::turn::types::{ConversationMode, TurnRecord};
+
+#[derive(Debug, Clone)]
+pub struct PromptHarnessInput<'a> {
+    pub mode: ConversationMode,
+    pub retrieval: &'a RetrievalOutput,
+    pub recent_turns: &'a [TurnRecord],
+    pub user_input: &'a str,
+    pub explicit_instruction: Option<&'a str>,
+    pub restructuring_md: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AssembledPrompt {
+    pub system_prompt: String,
+    pub system_prompt_hash: String,
+}
+
+fn mode_modifier_md(mode: ConversationMode) -> String {
+    format!(
+        "## Mode modifier\n\nOperational mode for this turn: **`{}`**.\n",
+        mode.as_str()
+    )
+}
+
+fn profile_block(retrieval: &RetrievalOutput) -> Option<String> {
+    retrieval.profile_snapshot.as_ref().map(|p| {
+        format!(
+            "## User profile\n\nVersion **{}**.\n\n```json\n{}\n```\n",
+            p.version,
+            serde_json::to_string_pretty(&p.profile_data).unwrap_or_else(|_| "{}".into())
+        )
+    })
+}
+
+fn recent_turns_md(turns: &[TurnRecord]) -> String {
+    if turns.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("## Recent conversation\n\n");
+    for t in turns {
+        out.push_str(&format!("**User:** {}\n\n", t.input.trim()));
+        if let Some(resp) = &t.response {
+            out.push_str(&format!("**Assistant:** {}\n\n", resp.trim()));
+        }
+    }
+    out
+}
+
+fn current_input_md(input: &str, explicit: Option<&str>) -> String {
+    let mut out = format!("## Current input\n\n{}\n", input.trim());
+    if let Some(inst) = explicit.filter(|s| !s.trim().is_empty()) {
+        out.push_str(&format!("\n**Explicit instruction:** {}\n", inst.trim()));
+    }
+    out
+}
+
+/// Assemble the full system prompt (layers 1–6); user message sent separately to the model.
+pub fn assemble(input: PromptHarnessInput<'_>) -> AssembledPrompt {
+    let mut parts = Vec::new();
+
+    parts.push(format!("## Stable character\n\n{STABLE_CHARACTER}\n"));
+
+    if let Some(profile) = profile_block(input.retrieval) {
+        parts.push(profile);
+    }
+
+    parts.push(mode_modifier_md(input.mode));
+
+    let memory_md = format_retrieval_output_markdown(
+        input.retrieval,
+        &RetrievalMarkdownConfig {
+            section_heading: "### Retrieved memory and goals",
+            ..RetrievalMarkdownConfig::default()
+        },
+    );
+    if !memory_md.trim().is_empty() {
+        parts.push(memory_md);
+    }
+
+    if let Some(rest) = input.restructuring_md.filter(|s| !s.trim().is_empty()) {
+        parts.push(rest.to_string());
+    }
+
+    let recent = recent_turns_md(input.recent_turns);
+    if !recent.is_empty() {
+        parts.push(recent);
+    }
+
+    parts.push(current_input_md(
+        input.user_input,
+        input.explicit_instruction,
+    ));
+
+    let system_prompt = parts.join("\n");
+    let hash = format!("{:x}", Sha256::digest(system_prompt.as_bytes()));
+    AssembledPrompt {
+        system_prompt,
+        system_prompt_hash: hash,
+    }
+}
+
+pub fn restructuring_supplement_md(
+    retrieval: &RetrievalOutput,
+    active_domains: &[String],
+) -> Option<String> {
+    let flagged_mem = retrieval.items.iter().any(|item| {
+        matches!(
+            item.memory.state,
+            crate::memory::MemoryState::Contested | crate::memory::MemoryState::Restructuring
+        )
+    });
+    if !flagged_mem && active_domains.is_empty() {
+        return None;
+    }
+    let domains = if active_domains.is_empty() {
+        "unknown".to_string()
+    } else {
+        active_domains.join(", ")
+    };
+    Some(format!(
+        "### Restructuring / tension modifier\n\nActive restructuring window for **{domains}**.\n\
+         Relevant contradictions may be in tension.\n\
+         Do not resolve artificially.\n\
+         Surface uncertainty when it affects the answer.\n\
+         Treat corrections in this domain as high-value signal.\n"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::RetrievalDegraded;
+
+    #[test]
+    fn stable_character_present_in_assembled_prompt() {
+        let retrieval = RetrievalOutput {
+            items: vec![],
+            profile_snapshot: None,
+            active_goals: vec![],
+            degraded: RetrievalDegraded::None,
+        };
+        let assembled = assemble(PromptHarnessInput {
+            mode: ConversationMode::Exploration,
+            retrieval: &retrieval,
+            recent_turns: &[],
+            user_input: "hello",
+            explicit_instruction: None,
+            restructuring_md: None,
+        });
+        assert!(assembled.system_prompt.contains("Stable character"));
+        assert!(assembled.system_prompt.contains("Honest about being AI"));
+        assert!(!assembled.system_prompt_hash.is_empty());
+    }
+}

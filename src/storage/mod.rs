@@ -6,6 +6,7 @@ pub mod outbox;
 pub mod postgres;
 pub mod redis_cache;
 pub mod traits;
+pub mod turn_store;
 
 #[cfg(feature = "qdrant")]
 pub mod qdrant_index;
@@ -15,6 +16,7 @@ pub use noop_vector::NoopVectorIndex;
 pub use noop_warm_blob::LocalWarmBlobCache;
 pub use postgres::PostgresMemoryStore;
 pub use redis_cache::{RedisHotCache, RedisWarmBlobCache};
+pub use turn_store::{InsertFeedback, InsertTurn, PostgresTurnStore, TurnStore};
 pub use traits::{
     ContradictionResolve, HotContextCache, IndexOutboxItem, InsertProfileVersion,
     InsertSuccessorHint, JarvisMemoryStore, MemoryVectorIndex, UpsertContradictionEntry,

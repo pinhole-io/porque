@@ -1,0 +1,17 @@
+[
+  {
+    "input": "Should I use Postgres or SQLite?",
+    "modality": "text",
+    "expected": "decision"
+  },
+  {
+    "input": "Fix this ASAP",
+    "modality": "text",
+    "expected": "urgent"
+  },
+  {
+    "input": "hello",
+    "modality": "voice",
+    "expected": "voice"
+  }
+]
