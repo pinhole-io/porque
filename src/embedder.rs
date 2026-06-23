@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+#[cfg(feature = "server")]
 use serde::Deserialize;
 
 use crate::JarvisMemoryError;
@@ -37,11 +38,13 @@ impl JarvisEmbedder for LexicalNoopEmbedder {
     }
 }
 
+#[cfg(feature = "server")]
 #[derive(Debug, Deserialize)]
 struct EmbeddingsEnvelope {
     data: Vec<EmbeddingRow>,
 }
 
+#[cfg(feature = "server")]
 #[derive(Debug, Deserialize)]
 struct EmbeddingRow {
     embedding: Vec<f32>,
