@@ -37,7 +37,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("created v{} id={}", v1.version, v1.id);
 
     let loaded = store.get(v1.id).await?;
-    println!("fetched title={:?} chars={}", loaded.title, loaded.content.len());
+    println!(
+        "fetched title={:?} chars={}",
+        loaded.title,
+        loaded.content.len()
+    );
 
     let v2 = store
         .create(CreateArtifactRequest {

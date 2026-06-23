@@ -8,6 +8,7 @@ use crate::artifacts::ArtifactStore;
 use crate::config::JarvisConfig;
 use crate::consolidation::spawn_scheduler;
 use crate::embedder::{build_embedder, JarvisEmbedder};
+use crate::graphiti::{build_graph_context, GraphContextSource};
 use crate::llm::LlmClient;
 use crate::storage::{
     LocalHotCache, LocalWarmBlobCache, MemoryVectorIndex, NoopVectorIndex, PostgresMemoryStore,
@@ -29,6 +30,7 @@ pub struct AppState {
     pub artifact_store: ArtifactStore,
     pub turn_engine: Arc<TurnEngine>,
     pub feedback_handler: Arc<FeedbackHandler>,
+    pub graph_context: Arc<dyn GraphContextSource>,
 }
 
 impl AppState {
@@ -64,6 +66,8 @@ impl AppState {
             None
         };
 
+        let graph_context = build_graph_context(&config);
+
         let turn_engine = Arc::new(TurnEngine::new(
             config.clone(),
             turn_store.clone(),
@@ -73,6 +77,7 @@ impl AppState {
             warm_cache,
             embedder,
             llm,
+            graph_context.clone(),
         ));
 
         let feedback_handler = Arc::new(FeedbackHandler::new(
@@ -81,10 +86,7 @@ impl AppState {
         ));
 
         if config.consolidation_enabled {
-            spawn_scheduler(
-                PostgresMemoryStore::new(pool.clone()),
-                pool.clone(),
-            );
+            spawn_scheduler(PostgresMemoryStore::new(pool.clone()), pool.clone());
         }
 
         Ok(Self {
@@ -95,6 +97,7 @@ impl AppState {
             artifact_store,
             turn_engine,
             feedback_handler,
+            graph_context,
         })
     }
 
@@ -103,6 +106,14 @@ impl AppState {
             .execute(&self.pool)
             .await
             .map_err(|e| JarvisError::Memory(JarvisMemoryError::Database(e)))?;
+
+        if self.config.graphiti_url.is_some() {
+            self.graph_context
+                .healthcheck()
+                .await
+                .map_err(JarvisError::GraphContext)?;
+        }
+
         Ok(())
     }
 }

@@ -153,6 +153,9 @@ cargo test --no-default-features --features qdrant
 | `JARVIS_CONSOLIDATION_ENABLED` | no | Background nightly/weekly jobs |
 | `JARVIS_ADMIN_ENABLED` | no | `/v1/admin/*` routes |
 | `CLICKHOUSE_URL` | no | Training log sink (with `clickhouse` feature) |
+| `JARVIS_GRAPHITI_URL` | no | Graphiti sidecar base URL (e.g. `http://127.0.0.1:8000`) |
+| `JARVIS_GRAPHITI_MAX_FACTS` | no | Max graph facts in prompt (default `10`) |
+| `JARVIS_GRAPHITI_INGEST_ENABLED` | no | Post-turn Graphiti ingest (default on when URL set) |
 
 ## Examples
 
@@ -197,6 +200,7 @@ cargo test --test integration_memory -- --ignored --nocapture
 | [docs/architecture.md](docs/architecture.md) | Service boundaries |
 | [docs/memory-runbook.md](docs/memory-runbook.md) | Memory APIs and ops |
 | [docs/personality-and-turns.md](docs/personality-and-turns.md) | Prompt assembly and turns |
+| [docs/graphiti-integration.md](docs/graphiti-integration.md) | Optional Graphiti sidecar |
 | [docs/implementation-roadmap.md](docs/implementation-roadmap.md) | Original phased plan |
 
 ## License

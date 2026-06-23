@@ -4,7 +4,9 @@ use chrono::{DateTime, Duration, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::consolidation::pattern_extract::{extract_patterns_from_turns, propose_profile_candidate};
+use crate::consolidation::pattern_extract::{
+    extract_patterns_from_turns, propose_profile_candidate,
+};
 use crate::consolidation::restructuring::refresh_domain_metrics;
 use crate::storage::PostgresMemoryStore;
 use crate::JarvisMemoryError;

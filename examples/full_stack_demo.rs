@@ -99,7 +99,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     checklist.push("session");
     println!("session_id={}", session.id);
 
-    step(4, "Turn 1 (mode, retrieval, prompt, LLM, interaction memory, training enqueue)");
+    step(
+        4,
+        "Turn 1 (mode, retrieval, prompt, LLM, interaction memory, training enqueue)",
+    );
     let turn1 = state
         .turn_engine
         .process_turn(
@@ -122,7 +125,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         turn1.mode.as_str(),
         turn1.mode_confidence
     );
-    println!("response (truncated): {}…", turn1.response.chars().take(120).collect::<String>());
+    println!(
+        "response (truncated): {}…",
+        turn1.response.chars().take(120).collect::<String>()
+    );
 
     step(5, "Correction feedback (reinforcement path)");
     let _feedback = state
@@ -214,12 +220,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     step(10, "Apply profile candidate (if pending)");
     if let Some(candidate) = nightly.get("profile_candidate").and_then(|v| v.as_str()) {
         if let Ok(candidate_id) = Uuid::parse_str(candidate) {
-            let profile_id = apply_profile_candidate(
-                state.memory_store.as_ref(),
-                &state.pool,
-                candidate_id,
-            )
-            .await?;
+            let profile_id =
+                apply_profile_candidate(state.memory_store.as_ref(), &state.pool, candidate_id)
+                    .await?;
             checklist.push("profile apply");
             println!("applied profile_id={profile_id}");
         } else {

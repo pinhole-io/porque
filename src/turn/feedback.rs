@@ -18,10 +18,7 @@ pub struct FeedbackHandler {
 }
 
 impl FeedbackHandler {
-    pub fn new(
-        turn_store: Arc<dyn TurnStore>,
-        memory_store: Arc<PostgresMemoryStore>,
-    ) -> Self {
+    pub fn new(turn_store: Arc<dyn TurnStore>, memory_store: Arc<PostgresMemoryStore>) -> Self {
         Self {
             turn_store,
             memory_store,

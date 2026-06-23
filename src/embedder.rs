@@ -22,9 +22,7 @@ pub struct LexicalNoopEmbedder {
 impl LexicalNoopEmbedder {
     #[must_use]
     pub fn new(dims: usize) -> Self {
-        Self {
-            dims: dims.max(1),
-        }
+        Self { dims: dims.max(1) }
     }
 }
 
@@ -50,6 +48,7 @@ struct EmbeddingRow {
 }
 
 /// OpenAI-compatible embeddings HTTP client.
+#[cfg(feature = "server")]
 pub struct OpenAiJarvisEmbedder {
     dims: usize,
     model_id: String,
@@ -58,6 +57,7 @@ pub struct OpenAiJarvisEmbedder {
     api_key: String,
 }
 
+#[cfg(feature = "server")]
 impl OpenAiJarvisEmbedder {
     pub fn new(
         base_url: &str,
@@ -80,6 +80,7 @@ impl OpenAiJarvisEmbedder {
     }
 }
 
+#[cfg(feature = "server")]
 #[async_trait]
 impl JarvisEmbedder for OpenAiJarvisEmbedder {
     fn vector_dimensions(&self) -> usize {
@@ -153,6 +154,7 @@ pub fn build_embedder(
 ) -> Arc<dyn JarvisEmbedder + Send + Sync> {
     let dims = dimensions.max(1);
     match kind.trim().to_ascii_lowercase().as_str() {
+        #[cfg(feature = "server")]
         "openai" => {
             if let Some(key) = api_key.filter(|k| !k.is_empty()) {
                 match OpenAiJarvisEmbedder::new(base_url, key, model_id, dims) {
@@ -164,6 +166,12 @@ pub fn build_embedder(
             } else {
                 tracing::warn!("JARVIS_EMBEDDER=openai but OPENAI_API_KEY missing; using lexical");
             }
+            Arc::new(LexicalNoopEmbedder::new(dims))
+        }
+        #[cfg(not(feature = "server"))]
+        "openai" => {
+            let _ = (base_url, api_key, model_id);
+            tracing::warn!("JARVIS_EMBEDDER=openai requires jarvis `server` feature; using lexical");
             Arc::new(LexicalNoopEmbedder::new(dims))
         }
         _ => Arc::new(LexicalNoopEmbedder::new(dims)),

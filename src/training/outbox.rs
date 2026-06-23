@@ -42,11 +42,10 @@ pub async fn drain_training_outbox(pool: &PgPool, batch: i64) -> Result<usize, J
 }
 
 pub async fn load_signal_weights(pool: &PgPool) -> Result<serde_json::Value, JarvisMemoryError> {
-    let rules: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT rules FROM signal_weights WHERE name = 'default' LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await?;
+    let rules: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT rules FROM signal_weights WHERE name = 'default' LIMIT 1")
+            .fetch_optional(pool)
+            .await?;
     Ok(rules.unwrap_or_else(|| {
         serde_json::json!({
             "correction": -1.0,

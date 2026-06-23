@@ -30,6 +30,7 @@ export QDRANT_COLLECTION ?= jarvis_mem
 export QDRANT_DIMS ?= 1536
 export JARVIS_TURNS_ENABLED ?= 1
 export JARVIS_BIND_ADDR ?= 127.0.0.1:8080
+export JARVIS_GRAPHITI_URL ?= http://127.0.0.1:8000
 
 .DEFAULT_GOAL := help
 
@@ -40,7 +41,7 @@ help: ## Display this help
 
 ##@ Infrastructure
 
-infra-up: ## Start Postgres, Redis, and Qdrant (.docker/)
+infra-up: ## Start Postgres, Redis, Qdrant, Neo4j, and Graphiti (.docker/)
 	@echo "${BLUE}Starting Jarvis dev infrastructure...${NC}"
 	$(COMPOSE) up -d
 	@echo "${GREEN}✓ Infrastructure started${NC}"
@@ -48,6 +49,8 @@ infra-up: ## Start Postgres, Redis, and Qdrant (.docker/)
 	@echo "  - PostgreSQL:  localhost:5432 (database: jarvis)"
 	@echo "  - Redis:       localhost:6379"
 	@echo "  - Qdrant:      gRPC localhost:6334, dashboard http://localhost:6333"
+	@echo "  - Neo4j:       browser http://localhost:7474 (bolt :7687)"
+	@echo "  - Graphiti:    http://localhost:8000 (needs OPENAI_API_KEY for ingest)"
 
 infra-down: ## Stop dev infrastructure
 	@echo "${BLUE}Stopping Jarvis dev infrastructure...${NC}"
@@ -65,17 +68,18 @@ infra-reset: ## Stop infra and remove volumes (destructive)
 	$(COMPOSE) down -v
 	@echo "${GREEN}✓ Infrastructure reset${NC}"
 
-wait-infra: infra-up ## Wait until Postgres, Redis, and Qdrant accept connections (up to 90s)
-	@echo "${BLUE}Waiting for Postgres (5432), Redis (6379), Qdrant (6334)...${NC}"
+wait-infra: infra-up ## Wait until Postgres, Redis, Qdrant, and Graphiti accept connections (up to 120s)
+	@echo "${BLUE}Waiting for Postgres (5432), Redis (6379), Qdrant (6334), Graphiti (8000)...${NC}"
 	@ports_ok() { \
 		timeout 1 bash -c 'echo >/dev/tcp/127.0.0.1/5432' 2>/dev/null \
 			&& timeout 1 bash -c 'echo >/dev/tcp/127.0.0.1/6379' 2>/dev/null \
-			&& timeout 1 bash -c 'echo >/dev/tcp/127.0.0.1/6334' 2>/dev/null; \
+			&& timeout 1 bash -c 'echo >/dev/tcp/127.0.0.1/6334' 2>/dev/null \
+			&& timeout 1 bash -c 'echo >/dev/tcp/127.0.0.1/8000' 2>/dev/null; \
 	}; \
 	if ! ports_ok; then \
-		for i in $$(seq 1 90); do \
+		for i in $$(seq 1 120); do \
 			if ports_ok; then break; fi; \
-			if [ $$i -eq 90 ]; then \
+			if [ $$i -eq 120 ]; then \
 				echo "${RED}Timed out waiting for dev infrastructure.${NC}"; \
 				echo "${YELLOW}Try:${NC} make infra-status"; \
 				exit 1; \

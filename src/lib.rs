@@ -17,6 +17,8 @@ pub mod training;
 #[cfg(feature = "server")]
 pub mod app;
 #[cfg(feature = "server")]
+pub mod graphiti;
+#[cfg(feature = "server")]
 pub mod llm;
 #[cfg(feature = "server")]
 pub mod personality;
@@ -48,6 +50,6 @@ pub async fn run_memory_migrations(pool: &PgPool) -> Result<(), sqlx::migrate::M
 #[cfg(feature = "server")]
 pub use app::AppState;
 #[cfg(feature = "server")]
-pub use turn::TurnEngine;
-#[cfg(feature = "server")]
 pub use transport::http;
+#[cfg(feature = "server")]
+pub use turn::TurnEngine;

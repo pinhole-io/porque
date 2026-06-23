@@ -2,9 +2,7 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::memory::{
-    format_retrieval_output_markdown, RetrievalMarkdownConfig, RetrievalOutput,
-};
+use crate::memory::{format_retrieval_output_markdown, RetrievalMarkdownConfig, RetrievalOutput};
 use crate::persona::STABLE_CHARACTER;
 use crate::turn::types::{ConversationMode, TurnRecord};
 
@@ -15,6 +13,7 @@ pub struct PromptHarnessInput<'a> {
     pub recent_turns: &'a [TurnRecord],
     pub user_input: &'a str,
     pub explicit_instruction: Option<&'a str>,
+    pub graph_context_md: Option<&'a str>,
     pub restructuring_md: Option<&'a str>,
 }
 
@@ -86,6 +85,10 @@ pub fn assemble(input: PromptHarnessInput<'_>) -> AssembledPrompt {
         parts.push(memory_md);
     }
 
+    if let Some(graph) = input.graph_context_md.filter(|s| !s.trim().is_empty()) {
+        parts.push(graph.to_string());
+    }
+
     if let Some(rest) = input.restructuring_md.filter(|s| !s.trim().is_empty()) {
         parts.push(rest.to_string());
     }
@@ -154,10 +157,46 @@ mod tests {
             recent_turns: &[],
             user_input: "hello",
             explicit_instruction: None,
+            graph_context_md: None,
             restructuring_md: None,
         });
         assert!(assembled.system_prompt.contains("Stable character"));
         assert!(assembled.system_prompt.contains("Honest about being AI"));
         assert!(!assembled.system_prompt_hash.is_empty());
+    }
+
+    #[test]
+    fn graph_context_between_memory_and_restructuring() {
+        let retrieval = RetrievalOutput {
+            items: vec![],
+            profile_snapshot: None,
+            active_goals: vec![],
+            degraded: RetrievalDegraded::None,
+        };
+        let graph_md = "### Graph context\n\n- **Fact**: value\n";
+        let restructuring = "### Restructuring / tension modifier\n\nActive window.\n";
+        let assembled = assemble(PromptHarnessInput {
+            mode: ConversationMode::Exploration,
+            retrieval: &retrieval,
+            recent_turns: &[],
+            user_input: "hello",
+            explicit_instruction: None,
+            graph_context_md: Some(graph_md),
+            restructuring_md: Some(restructuring),
+        });
+        let mem_pos = assembled
+            .system_prompt
+            .find("Retrieved memory and goals")
+            .expect("memory section");
+        let graph_pos = assembled
+            .system_prompt
+            .find("Graph context")
+            .expect("graph section");
+        let rest_pos = assembled
+            .system_prompt
+            .find("Restructuring")
+            .expect("restructuring section");
+        assert!(mem_pos < graph_pos);
+        assert!(graph_pos < rest_pos);
     }
 }

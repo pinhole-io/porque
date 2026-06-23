@@ -27,8 +27,7 @@ impl LlmClient {
         let http = HttpClient::new(ClientConfig::default())
             .map_err(|e| JarvisError::Llm(e.to_string()))?;
 
-        let options =
-            ChatOptions::new(&config.openai_base_url, api_key, &config.openai_model);
+        let options = ChatOptions::new(&config.openai_base_url, api_key, &config.openai_model);
 
         Ok(Self {
             http,

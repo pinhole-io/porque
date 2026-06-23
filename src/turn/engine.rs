@@ -9,11 +9,12 @@ use uuid::Uuid;
 use crate::config::JarvisConfig;
 use crate::consolidation::restructuring::active_restructuring_domains;
 use crate::embedder::JarvisEmbedder;
+use crate::graphiti::{
+    format_graph_context_markdown, messages_for_turn, spawn_ingest, GraphContextSource,
+};
 use crate::llm::LlmClient;
 use crate::memory::{MemoryRetriever, MemoryType, RetrievalQuery, RetrieveOpts};
-use crate::personality::{
-    assemble, detect_mode, restructuring_supplement_md, PromptHarnessInput,
-};
+use crate::personality::{assemble, detect_mode, restructuring_supplement_md, PromptHarnessInput};
 use crate::storage::{
     HotContextCache, InsertTurn, JarvisMemoryStore, MemoryVectorIndex, PostgresMemoryStore,
     TurnStore, UpsertMemory, WarmPathBlobCache,
@@ -34,6 +35,7 @@ pub struct TurnEngine {
     warm_cache: Option<Arc<dyn WarmPathBlobCache>>,
     embedder: Arc<dyn JarvisEmbedder>,
     llm: Option<LlmClient>,
+    graph_context: Arc<dyn GraphContextSource>,
 }
 
 impl TurnEngine {
@@ -47,6 +49,7 @@ impl TurnEngine {
         warm_cache: Option<Arc<dyn WarmPathBlobCache>>,
         embedder: Arc<dyn JarvisEmbedder>,
         llm: Option<LlmClient>,
+        graph_context: Arc<dyn GraphContextSource>,
     ) -> Self {
         Self {
             config,
@@ -57,6 +60,7 @@ impl TurnEngine {
             warm_cache,
             embedder,
             llm,
+            graph_context,
         }
     }
 
@@ -136,23 +140,35 @@ impl TurnEngine {
             )
         };
 
-        let (retrieval, _logs) = retriever
-            .retrieve(
-                &query,
-                retrieval_query_id,
-                Some(session_id),
-                retrieve_opts,
-            )
-            .await?;
-
         let mut recent = self
             .turn_store
             .list_recent_turns(session_id, RECENT_TURN_LIMIT)
             .await?;
         recent.reverse();
 
-        let restructuring_domains =
-            active_restructuring_domains(self.memory_store.pool()).await?;
+        let graph_messages = messages_for_turn(&recent, &req.input);
+        let group_id = session_id.to_string();
+        let max_facts = self.config.graphiti_max_facts;
+        let graph_client = self.graph_context.clone();
+
+        let retrieve_fut =
+            retriever.retrieve(&query, retrieval_query_id, Some(session_id), retrieve_opts);
+        let graph_fut = graph_client.fetch_context(&group_id, &graph_messages, max_facts);
+
+        let (retrieve_result, graph_snapshot) = tokio::join!(retrieve_fut, graph_fut);
+        let (retrieval, _logs) = retrieve_result?;
+        let graph_context_md = format_graph_context_markdown(&graph_snapshot);
+        let graph_fact_ids: Vec<String> = graph_snapshot
+            .facts
+            .iter()
+            .map(|f| f.uuid.clone())
+            .collect();
+        let graphiti_degraded = match &graph_snapshot.degraded {
+            crate::graphiti::GraphContextDegraded::None => None,
+            crate::graphiti::GraphContextDegraded::Error { detail } => Some(detail.clone()),
+        };
+
+        let restructuring_domains = active_restructuring_domains(self.memory_store.pool()).await?;
         let restructuring_md = restructuring_supplement_md(&retrieval, &restructuring_domains);
 
         let assembled = assemble(PromptHarnessInput {
@@ -161,6 +177,7 @@ impl TurnEngine {
             recent_turns: &recent,
             user_input: &req.input,
             explicit_instruction: req.explicit_instruction.as_deref(),
+            graph_context_md: Some(graph_context_md.as_str()).filter(|s| !s.is_empty()),
             restructuring_md: restructuring_md.as_deref(),
         });
 
@@ -186,9 +203,20 @@ impl TurnEngine {
             "domains": restructuring_domains,
             "mode_features": mode_result.features,
         });
+        let graphiti_ingest =
+            if self.config.graphiti_url.is_some() && self.config.graphiti_ingest_enabled {
+                "queued"
+            } else if self.config.graphiti_url.is_some() {
+                "skipped"
+            } else {
+                "disabled"
+            };
         let context_snapshot = serde_json::json!({
             "retrieval_item_ids": retrieval.items.iter().map(|i| i.memory.id).collect::<Vec<_>>(),
             "goal_ids": retrieval.active_goals.iter().map(|g| g.id).collect::<Vec<_>>(),
+            "graph_fact_ids": graph_fact_ids,
+            "graphiti_ingest": graphiti_ingest,
+            "graphiti_degraded": graphiti_degraded,
         });
 
         let turn = self
@@ -214,6 +242,17 @@ impl TurnEngine {
             .await?;
 
         self.write_interaction_memory(&turn, &response).await?;
+
+        if self.config.graphiti_url.is_some() && self.config.graphiti_ingest_enabled {
+            spawn_ingest(
+                self.graph_context.clone(),
+                group_id,
+                turn.id,
+                req.input.clone(),
+                response.clone(),
+                turn.created_at,
+            );
+        }
 
         let _ = enqueue_training_row(
             self.memory_store.pool(),

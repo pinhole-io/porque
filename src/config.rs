@@ -24,6 +24,11 @@ pub struct JarvisConfig {
     pub consolidation_enabled: bool,
     pub clickhouse_url: Option<String>,
     pub admin_enabled: bool,
+    pub graphiti_url: Option<String>,
+    pub graphiti_max_facts: usize,
+    pub graphiti_ingest_enabled: bool,
+    pub graphiti_read_timeout_ms: u64,
+    pub graphiti_ingest_timeout_ms: u64,
 }
 
 #[derive(Debug, Error)]
@@ -63,15 +68,17 @@ impl JarvisConfig {
             .and_then(|s| s.parse().ok())
             .unwrap_or(1536);
 
+        let graphiti_url = env::var("JARVIS_GRAPHITI_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+
         Ok(Self {
             database_url,
             redis_url: env::var("REDIS_URL")
                 .ok()
                 .or_else(|| env::var("JARVIS_REDIS_URL").ok())
                 .filter(|s| !s.trim().is_empty()),
-            qdrant_url: env::var("QDRANT_URL")
-                .ok()
-                .filter(|s| !s.trim().is_empty()),
+            qdrant_url: env::var("QDRANT_URL").ok().filter(|s| !s.trim().is_empty()),
             qdrant_collection: env::var("QDRANT_COLLECTION")
                 .unwrap_or_else(|_| "jarvis_mem".into()),
             qdrant_dims,
@@ -93,6 +100,23 @@ impl JarvisConfig {
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
             admin_enabled: env_truthy("JARVIS_ADMIN_ENABLED", false),
+            graphiti_url: graphiti_url.clone(),
+            graphiti_max_facts: env::var("JARVIS_GRAPHITI_MAX_FACTS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(10),
+            graphiti_ingest_enabled: match env::var("JARVIS_GRAPHITI_INGEST_ENABLED") {
+                Ok(_) => env_truthy("JARVIS_GRAPHITI_INGEST_ENABLED", true),
+                Err(_) => graphiti_url.is_some(),
+            },
+            graphiti_read_timeout_ms: env::var("JARVIS_GRAPHITI_TIMEOUT_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(5000),
+            graphiti_ingest_timeout_ms: env::var("JARVIS_GRAPHITI_INGEST_TIMEOUT_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(15_000),
         })
     }
 }

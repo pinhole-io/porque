@@ -34,4 +34,9 @@ Do **not** add plugin systems, workflow engines, or agent runners here.
 
 ## Docs
 
-- `docs/architecture.md`, `docs/loom-integration.md`, `docs/memory-runbook.md`
+- `docs/architecture.md`, `docs/loom-integration.md`, `docs/memory-runbook.md`, `docs/graphiti-integration.md`
+
+## Graphiti (optional)
+
+- External entity graph via HTTP sidecar (`JARVIS_GRAPHITI_URL`); Postgres remains SSOT for profile/goals/patterns.
+- Local stack: `make infra-up` in this crate (Neo4j + Graphiti in `.docker/`).

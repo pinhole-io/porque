@@ -53,4 +53,7 @@ pub enum JarvisError {
 
     #[error("admin endpoints disabled; set JARVIS_ADMIN_ENABLED=1")]
     AdminDisabled,
+
+    #[error("graphiti: {0}")]
+    GraphContext(String),
 }

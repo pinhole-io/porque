@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::artifacts::CreateArtifactRequest;
-use crate::consolidation::{run_job, ConsolidationJob};
 use crate::consolidation::pattern_extract::apply_profile_candidate;
+use crate::consolidation::{run_job, ConsolidationJob};
 use crate::turn::types::{CreateTurnRequest, SubmitFeedbackRequest};
 use crate::JarvisError;
 
@@ -50,7 +50,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/v1/sessions", post(create_session))
-        .route("/v1/sessions/{session_id}/turns", post(create_turn).get(list_turns))
+        .route(
+            "/v1/sessions/{session_id}/turns",
+            post(create_turn).get(list_turns),
+        )
         .route(
             "/v1/sessions/{session_id}/turns/{turn_id}/feedback",
             post(submit_feedback),
@@ -152,9 +155,7 @@ async fn run_consolidation(
         "nightly" => ConsolidationJob::Nightly,
         "weekly" => ConsolidationJob::Weekly,
         other => {
-            return Err(AppError(JarvisError::Llm(format!(
-                "unknown job {other}"
-            ))));
+            return Err(AppError(JarvisError::Llm(format!("unknown job {other}"))));
         }
     };
     Ok(Json(
@@ -169,12 +170,8 @@ async fn apply_profile(
     if !state.config.admin_enabled {
         return Err(AppError(JarvisError::AdminDisabled));
     }
-    let id = apply_profile_candidate(
-        state.memory_store.as_ref(),
-        &state.pool,
-        candidate_id,
-    )
-    .await?;
+    let id =
+        apply_profile_candidate(state.memory_store.as_ref(), &state.pool, candidate_id).await?;
     Ok(Json(serde_json::json!({ "profile_id": id })))
 }
 

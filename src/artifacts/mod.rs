@@ -45,7 +45,10 @@ impl ArtifactStore {
         Self { pool }
     }
 
-    pub async fn create(&self, req: CreateArtifactRequest) -> Result<ArtifactRecord, JarvisMemoryError> {
+    pub async fn create(
+        &self,
+        req: CreateArtifactRequest,
+    ) -> Result<ArtifactRecord, JarvisMemoryError> {
         let id = Uuid::new_v4();
         let version = if req.supersedes_id.is_some() { 2 } else { 1 };
 
@@ -64,13 +67,11 @@ impl ArtifactStore {
         .execute(&self.pool)
         .await?;
 
-        sqlx::query(
-            "INSERT INTO artifact_contents (artifact_id, content) VALUES ($1, $2)",
-        )
-        .bind(id)
-        .bind(&req.content)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query("INSERT INTO artifact_contents (artifact_id, content) VALUES ($1, $2)")
+            .bind(id)
+            .bind(&req.content)
+            .execute(&self.pool)
+            .await?;
 
         self.get(id).await
     }

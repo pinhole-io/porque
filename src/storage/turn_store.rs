@@ -147,13 +147,12 @@ impl TurnStore for PostgresTurnStore {
     }
 
     async fn get_session(&self, id: Uuid) -> Result<SessionRecord, JarvisMemoryError> {
-        let row: SessionRow = sqlx::query_as(
-            "SELECT id, created_at, metadata FROM sessions WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(JarvisMemoryError::SessionNotFound(id))?;
+        let row: SessionRow =
+            sqlx::query_as("SELECT id, created_at, metadata FROM sessions WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or(JarvisMemoryError::SessionNotFound(id))?;
         Ok(SessionRecord {
             id: row.id,
             created_at: row.created_at,
