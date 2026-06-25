@@ -100,13 +100,11 @@ impl GraphContextSource for HttpGraphitiClient {
             return;
         }
 
-        let user_uuid = format!("{turn_id}-user");
-        let assistant_uuid = format!("{turn_id}-assistant");
         let messages = [
             GraphMessage {
                 content: user_input.to_string(),
                 role_type: GraphRoleType::User,
-                uuid: Some(user_uuid),
+                uuid: None,
                 role: Some("user".into()),
                 timestamp,
                 source_description: "jarvis turn".into(),
@@ -114,7 +112,7 @@ impl GraphContextSource for HttpGraphitiClient {
             GraphMessage {
                 content: assistant_response.to_string(),
                 role_type: GraphRoleType::Assistant,
-                uuid: Some(assistant_uuid),
+                uuid: None,
                 role: Some("assistant".into()),
                 timestamp,
                 source_description: "jarvis turn".into(),
