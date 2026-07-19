@@ -17,7 +17,7 @@ use crate::artifacts::CreateArtifactRequest;
 use crate::consolidation::pattern_extract::apply_profile_candidate;
 use crate::consolidation::{run_job, ConsolidationJob};
 use crate::turn::types::{CreateTurnRequest, SubmitFeedbackRequest};
-use crate::JarvisError;
+use crate::PorqueError;
 
 #[derive(Serialize)]
 struct HealthResponse {
@@ -149,13 +149,13 @@ async fn run_consolidation(
     Json(body): Json<RunConsolidationBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     if !state.config.admin_enabled {
-        return Err(AppError(JarvisError::AdminDisabled));
+        return Err(AppError(PorqueError::AdminDisabled));
     }
     let job = match body.job.as_str() {
         "nightly" => ConsolidationJob::Nightly,
         "weekly" => ConsolidationJob::Weekly,
         other => {
-            return Err(AppError(JarvisError::Llm(format!("unknown job {other}"))));
+            return Err(AppError(PorqueError::Llm(format!("unknown job {other}"))));
         }
     };
     Ok(Json(
@@ -168,41 +168,41 @@ async fn apply_profile(
     Path(candidate_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     if !state.config.admin_enabled {
-        return Err(AppError(JarvisError::AdminDisabled));
+        return Err(AppError(PorqueError::AdminDisabled));
     }
     let id =
         apply_profile_candidate(state.memory_store.as_ref(), &state.pool, candidate_id).await?;
     Ok(Json(serde_json::json!({ "profile_id": id })))
 }
 
-struct AppError(JarvisError);
+struct AppError(PorqueError);
 
-impl From<JarvisError> for AppError {
-    fn from(e: JarvisError) -> Self {
+impl From<PorqueError> for AppError {
+    fn from(e: PorqueError) -> Self {
         Self(e)
     }
 }
 
-impl From<crate::JarvisMemoryError> for AppError {
-    fn from(e: crate::JarvisMemoryError) -> Self {
-        Self(JarvisError::Memory(e))
+impl From<crate::PorqueMemoryError> for AppError {
+    fn from(e: crate::PorqueMemoryError) -> Self {
+        Self(PorqueError::Memory(e))
     }
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> axum::response::Response {
         let status = match &self.0 {
-            JarvisError::Memory(e) => match e {
-                crate::JarvisMemoryError::SessionNotFound(_)
-                | crate::JarvisMemoryError::TurnNotFound(_)
-                | crate::JarvisMemoryError::ArtifactNotFound(_)
-                | crate::JarvisMemoryError::NotFound(_) => StatusCode::NOT_FOUND,
-                crate::JarvisMemoryError::Conflict(_) => StatusCode::CONFLICT,
+            PorqueError::Memory(e) => match e {
+                crate::PorqueMemoryError::SessionNotFound(_)
+                | crate::PorqueMemoryError::TurnNotFound(_)
+                | crate::PorqueMemoryError::ArtifactNotFound(_)
+                | crate::PorqueMemoryError::NotFound(_) => StatusCode::NOT_FOUND,
+                crate::PorqueMemoryError::Conflict(_) => StatusCode::CONFLICT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             },
-            JarvisError::Config(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            JarvisError::TurnsDisabled => StatusCode::SERVICE_UNAVAILABLE,
-            JarvisError::AdminDisabled => StatusCode::FORBIDDEN,
+            PorqueError::Config(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            PorqueError::TurnsDisabled => StatusCode::SERVICE_UNAVAILABLE,
+            PorqueError::AdminDisabled => StatusCode::FORBIDDEN,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (

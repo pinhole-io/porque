@@ -6,7 +6,7 @@
 use chrono::Utc;
 use uuid::Uuid;
 
-use jarvis::memory::{
+use porque::memory::{
     apply_active_contradiction_resolution, bucket_priority, lexical_overlap,
     pick_contradiction_winner_pair, prioritize_within_budget, reconcile_pattern_preferences,
     ContradictionRecord, GoalRecord, MemoryRecord, MemoryState, MemoryType, RetrievalQuery,

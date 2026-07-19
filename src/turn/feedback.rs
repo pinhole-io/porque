@@ -6,11 +6,11 @@ use uuid::Uuid;
 use crate::memory::reinforcement::reinforce_pathway;
 use crate::memory::{MemoryType, PathwayOutcome};
 use crate::storage::{
-    InsertFeedback, InsertSuccessorHint, JarvisMemoryStore, PostgresMemoryStore, TurnStore,
+    InsertFeedback, InsertSuccessorHint, PorqueMemoryStore, PostgresMemoryStore, TurnStore,
     UpsertMemory,
 };
 use crate::turn::types::{FeedbackRecord, SubmitFeedbackRequest, TurnRecord};
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
 pub struct FeedbackHandler {
     turn_store: Arc<dyn TurnStore>,
@@ -30,10 +30,10 @@ impl FeedbackHandler {
         session_id: Uuid,
         turn_id: Uuid,
         req: SubmitFeedbackRequest,
-    ) -> Result<FeedbackRecord, JarvisMemoryError> {
+    ) -> Result<FeedbackRecord, PorqueMemoryError> {
         let turn = self.turn_store.get_turn(turn_id).await?;
         if turn.session_id != session_id {
-            return Err(JarvisMemoryError::Conflict(
+            return Err(PorqueMemoryError::Conflict(
                 "turn does not belong to session".into(),
             ));
         }
@@ -64,7 +64,7 @@ impl FeedbackHandler {
         &self,
         turn: &TurnRecord,
         req: &SubmitFeedbackRequest,
-    ) -> Result<(), JarvisMemoryError> {
+    ) -> Result<(), PorqueMemoryError> {
         let correction_text = req
             .payload
             .get("correction")
@@ -72,7 +72,7 @@ impl FeedbackHandler {
             .unwrap_or(&turn.input)
             .to_string();
 
-        let memory_id = JarvisMemoryStore::upsert_memory(
+        let memory_id = PorqueMemoryStore::upsert_memory(
             self.memory_store.as_ref(),
             UpsertMemory {
                 id: None,

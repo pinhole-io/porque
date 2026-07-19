@@ -3,13 +3,13 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
 pub async fn enqueue_training_row(
     pool: &PgPool,
     turn_id: Uuid,
     payload: serde_json::Value,
-) -> Result<i64, JarvisMemoryError> {
+) -> Result<i64, PorqueMemoryError> {
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO training_outbox (turn_id, payload) VALUES ($1, $2) RETURNING id",
     )
@@ -20,7 +20,7 @@ pub async fn enqueue_training_row(
     Ok(id)
 }
 
-pub async fn drain_training_outbox(pool: &PgPool, batch: i64) -> Result<usize, JarvisMemoryError> {
+pub async fn drain_training_outbox(pool: &PgPool, batch: i64) -> Result<usize, PorqueMemoryError> {
     let rows: Vec<(i64, serde_json::Value)> = sqlx::query_as(
         "SELECT id, payload FROM training_outbox WHERE processed_at IS NULL ORDER BY id LIMIT $1",
     )
@@ -41,7 +41,7 @@ pub async fn drain_training_outbox(pool: &PgPool, batch: i64) -> Result<usize, J
     Ok(rows.len())
 }
 
-pub async fn load_signal_weights(pool: &PgPool) -> Result<serde_json::Value, JarvisMemoryError> {
+pub async fn load_signal_weights(pool: &PgPool) -> Result<serde_json::Value, PorqueMemoryError> {
     let rules: Option<serde_json::Value> =
         sqlx::query_scalar("SELECT rules FROM signal_weights WHERE name = 'default' LIMIT 1")
             .fetch_optional(pool)

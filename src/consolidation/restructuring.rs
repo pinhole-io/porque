@@ -2,9 +2,9 @@
 
 use sqlx::PgPool;
 
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
-pub async fn active_restructuring_domains(pool: &PgPool) -> Result<Vec<String>, JarvisMemoryError> {
+pub async fn active_restructuring_domains(pool: &PgPool) -> Result<Vec<String>, PorqueMemoryError> {
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT domain FROM restructuring_domains WHERE state = 'restructuring'",
     )
@@ -13,7 +13,7 @@ pub async fn active_restructuring_domains(pool: &PgPool) -> Result<Vec<String>, 
     Ok(rows)
 }
 
-pub async fn refresh_domain_metrics(pool: &PgPool) -> Result<(), JarvisMemoryError> {
+pub async fn refresh_domain_metrics(pool: &PgPool) -> Result<(), PorqueMemoryError> {
     let domains: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT COALESCE(domain, 'general') FROM feedback_signals WHERE created_at > NOW() - INTERVAL '7 days'",
     )

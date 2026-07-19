@@ -1,11 +1,11 @@
-//! Embed the Jarvis axum router inside a host application.
+//! Embed the Porque axum router inside a host application.
 //!
-//! Jarvis routes (`/health`, `/v1/sessions`, …) are merged with a custom `/` route.
+//! Porque routes (`/health`, `/v1/sessions`, …) are merged with a custom `/` route.
 //!
 //! ```text
-//! export JARVIS_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/jarvis
-//! export JARVIS_BIND_ADDR=127.0.0.1:8090
-//! export JARVIS_TURNS_ENABLED=0
+//! export PORQUE_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/porque
+//! export PORQUE_BIND_ADDR=127.0.0.1:8090
+//! export PORQUE_TURNS_ENABLED=0
 //! cargo run --example embed_http_demo
 //! ```
 //!
@@ -14,20 +14,20 @@
 use std::sync::Arc;
 
 use axum::{routing::get, Json, Router};
-use jarvis::config::JarvisConfig;
-use jarvis::transport::http;
-use jarvis::AppState;
+use porque::config::PorqueConfig;
+use porque::transport::http;
+use porque::AppState;
 use serde_json::json;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env().add_directive("jarvis=info".parse()?),
+            tracing_subscriber::EnvFilter::from_default_env().add_directive("porque=info".parse()?),
         )
         .init();
 
-    let config = JarvisConfig::from_env()?;
+    let config = PorqueConfig::from_env()?;
     let bind = config.bind_addr.clone();
     let state = Arc::new(AppState::build(config).await?);
 
@@ -36,7 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         get(|| async {
             Json(json!({
                 "service": "host-app",
-                "jarvis": "routes mounted at /health, /ready, /v1/*"
+                "porque": "routes mounted at /health, /ready, /v1/*"
             }))
         }),
     );

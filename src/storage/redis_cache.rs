@@ -5,7 +5,7 @@ use serde_json::{from_str, to_string, Value};
 use uuid::Uuid;
 
 use crate::storage::traits::{HotContextCache, WarmPathBlobCache};
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
 #[derive(Clone)]
 pub struct RedisHotCache {
@@ -13,12 +13,12 @@ pub struct RedisHotCache {
 }
 
 impl RedisHotCache {
-    pub async fn connect(url: &str) -> Result<Self, JarvisMemoryError> {
+    pub async fn connect(url: &str) -> Result<Self, PorqueMemoryError> {
         let client =
-            redis::Client::open(url).map_err(|e| JarvisMemoryError::Redis(e.to_string()))?;
+            redis::Client::open(url).map_err(|e| PorqueMemoryError::Redis(e.to_string()))?;
         let mgr = redis::aio::ConnectionManager::new(client)
             .await
-            .map_err(|e| JarvisMemoryError::Redis(e.to_string()))?;
+            .map_err(|e| PorqueMemoryError::Redis(e.to_string()))?;
         Ok(Self { mgr })
     }
 
@@ -30,13 +30,13 @@ impl RedisHotCache {
 
 #[async_trait]
 impl HotContextCache for RedisHotCache {
-    async fn get_hint_ids(&self, key: &str) -> Result<Option<Vec<Uuid>>, JarvisMemoryError> {
+    async fn get_hint_ids(&self, key: &str) -> Result<Option<Vec<Uuid>>, PorqueMemoryError> {
         let mut conn = self.mgr.clone();
-        let k = format!("jarvis:hint:{key}");
+        let k = format!("porque:hint:{key}");
         let v: redis::RedisResult<Option<String>> =
             redis::cmd("GET").arg(&k).query_async(&mut conn).await;
 
-        match v.map_err(|e| JarvisMemoryError::Redis(e.to_string()))? {
+        match v.map_err(|e| PorqueMemoryError::Redis(e.to_string()))? {
             Some(s) => Ok(Some(from_str(&s)?)),
             None => Ok(None),
         }
@@ -47,9 +47,9 @@ impl HotContextCache for RedisHotCache {
         key: &str,
         ids: &[Uuid],
         ttl_secs: u64,
-    ) -> Result<(), JarvisMemoryError> {
+    ) -> Result<(), PorqueMemoryError> {
         let mut conn = self.mgr.clone();
-        let k = format!("jarvis:hint:{key}");
+        let k = format!("porque:hint:{key}");
         let serialized = to_string(ids)?;
         redis::pipe()
             .set(&k, serialized)
@@ -57,24 +57,24 @@ impl HotContextCache for RedisHotCache {
             .expire(&k, ttl_secs as i64)
             .exec_async(&mut conn)
             .await
-            .map_err(|e| JarvisMemoryError::Redis(e.to_string()))?;
+            .map_err(|e| PorqueMemoryError::Redis(e.to_string()))?;
         Ok(())
     }
 }
 
-/// JSON blob cache (`jarvis:warm:{key}`) for profile snapshots, serialized goals, session working-memory DTOs.
+/// JSON blob cache (`porque:warm:{key}`) for profile snapshots, serialized goals, session working-memory DTOs.
 #[derive(Clone)]
 pub struct RedisWarmBlobCache {
     mgr: redis::aio::ConnectionManager,
 }
 
 impl RedisWarmBlobCache {
-    pub async fn connect(url: &str) -> Result<Self, JarvisMemoryError> {
+    pub async fn connect(url: &str) -> Result<Self, PorqueMemoryError> {
         let client =
-            redis::Client::open(url).map_err(|e| JarvisMemoryError::Redis(e.to_string()))?;
+            redis::Client::open(url).map_err(|e| PorqueMemoryError::Redis(e.to_string()))?;
         let mgr = redis::aio::ConnectionManager::new(client)
             .await
-            .map_err(|e| JarvisMemoryError::Redis(e.to_string()))?;
+            .map_err(|e| PorqueMemoryError::Redis(e.to_string()))?;
         Ok(Self { mgr })
     }
 
@@ -86,13 +86,13 @@ impl RedisWarmBlobCache {
 
 #[async_trait]
 impl WarmPathBlobCache for RedisWarmBlobCache {
-    async fn get_json(&self, key: &str) -> Result<Option<Value>, JarvisMemoryError> {
+    async fn get_json(&self, key: &str) -> Result<Option<Value>, PorqueMemoryError> {
         let mut conn = self.mgr.clone();
-        let k = format!("jarvis:warm:{key}");
+        let k = format!("porque:warm:{key}");
         let v: redis::RedisResult<Option<String>> =
             redis::cmd("GET").arg(&k).query_async(&mut conn).await;
 
-        match v.map_err(|e| JarvisMemoryError::Redis(e.to_string()))? {
+        match v.map_err(|e| PorqueMemoryError::Redis(e.to_string()))? {
             Some(s) => Ok(Some(from_str(&s)?)),
             None => Ok(None),
         }
@@ -103,9 +103,9 @@ impl WarmPathBlobCache for RedisWarmBlobCache {
         key: &str,
         value: Value,
         ttl_secs: u64,
-    ) -> Result<(), JarvisMemoryError> {
+    ) -> Result<(), PorqueMemoryError> {
         let mut conn = self.mgr.clone();
-        let k = format!("jarvis:warm:{key}");
+        let k = format!("porque:warm:{key}");
         let serialized = to_string(&value)?;
         redis::pipe()
             .set(&k, serialized)
@@ -113,7 +113,7 @@ impl WarmPathBlobCache for RedisWarmBlobCache {
             .expire(&k, ttl_secs as i64)
             .exec_async(&mut conn)
             .await
-            .map_err(|e| JarvisMemoryError::Redis(e.to_string()))?;
+            .map_err(|e| PorqueMemoryError::Redis(e.to_string()))?;
         Ok(())
     }
 }

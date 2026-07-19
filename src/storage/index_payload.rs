@@ -4,14 +4,14 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::memory::MemoryType;
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
-fn value_as_f64_array(v: &Value) -> Result<Vec<f64>, JarvisMemoryError> {
+fn value_as_f64_array(v: &Value) -> Result<Vec<f64>, PorqueMemoryError> {
     let arr = v
         .as_array()
-        .ok_or_else(|| JarvisMemoryError::InvalidState("embedding must be JSON array".into()))?;
+        .ok_or_else(|| PorqueMemoryError::InvalidState("embedding must be JSON array".into()))?;
     if arr.is_empty() {
-        return Err(JarvisMemoryError::InvalidState(
+        return Err(PorqueMemoryError::InvalidState(
             "embedding array is empty".into(),
         ));
     }
@@ -20,7 +20,7 @@ fn value_as_f64_array(v: &Value) -> Result<Vec<f64>, JarvisMemoryError> {
         match tv.as_f64() {
             Some(f) => out.push(f),
             None => {
-                return Err(JarvisMemoryError::InvalidState(format!(
+                return Err(PorqueMemoryError::InvalidState(format!(
                     "embedding[{i}] is not a number",
                 )));
             }
@@ -37,11 +37,11 @@ pub fn finalize_memory_qdrant_payload(
     payload: Value,
     memory_id: Uuid,
     memory_type: &MemoryType,
-) -> Result<Value, JarvisMemoryError> {
+) -> Result<Value, PorqueMemoryError> {
     let mut root = match payload {
         Value::Object(m) => m,
         _ => {
-            return Err(JarvisMemoryError::InvalidState(
+            return Err(PorqueMemoryError::InvalidState(
                 "qdrant_payload must be a JSON object".into(),
             ))
         }
@@ -50,7 +50,7 @@ pub fn finalize_memory_qdrant_payload(
     let embed_val = root
         .get("embedding")
         .ok_or_else(|| {
-            JarvisMemoryError::InvalidState(
+            PorqueMemoryError::InvalidState(
                 "qdrant_payload.embedding required when enqueue_index is true".into(),
             )
         })?

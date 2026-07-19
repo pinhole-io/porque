@@ -15,13 +15,13 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::config::JarvisConfig;
+use crate::config::PorqueConfig;
 use crate::turn::types::TurnRecord;
 
 use client::HttpGraphitiClient;
 use noop::NoopGraphContext;
 
-pub fn build_graph_context(config: &JarvisConfig) -> Arc<dyn GraphContextSource> {
+pub fn build_graph_context(config: &PorqueConfig) -> Arc<dyn GraphContextSource> {
     if let Some(client) = HttpGraphitiClient::from_config(config) {
         Arc::new(client)
     } else {

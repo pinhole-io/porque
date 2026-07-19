@@ -4,9 +4,9 @@
 //! cargo run --example prompt_assembly_demo
 //! ```
 
-use jarvis::memory::{RetrievalDegraded, RetrievalOutput};
-use jarvis::personality::{assemble, PromptHarnessInput};
-use jarvis::turn::types::ConversationMode;
+use porque::memory::{RetrievalDegraded, RetrievalOutput};
+use porque::personality::{assemble, PromptHarnessInput};
+use porque::turn::types::ConversationMode;
 
 fn main() {
     let retrieval = RetrievalOutput {
@@ -20,7 +20,7 @@ fn main() {
         mode: ConversationMode::Exploration,
         retrieval: &retrieval,
         recent_turns: &[],
-        user_input: "Explain how Jarvis assembles prompts.",
+        user_input: "Explain how Porque assembles prompts.",
         explicit_instruction: Some("Keep it under three paragraphs.".into()),
         graph_context_md: Some("### Graph context\n\n- **Project**: Uses Restate\n"),
         restructuring_md: None,
@@ -33,7 +33,7 @@ fn main() {
     );
 
     assert!(assembled.system_prompt.contains("Stable character"));
-    assert!(assembled.system_prompt.contains("Explain how Jarvis"));
+    assert!(assembled.system_prompt.contains("Explain how Porque"));
     assert!(assembled.system_prompt.contains("Graph context"));
     println!("\nOK: stable character and user input present");
 }

@@ -6,7 +6,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::storage::traits::MemoryVectorIndex;
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
 #[derive(Clone, Default)]
 pub struct NoopVectorIndex {
@@ -25,9 +25,9 @@ impl MemoryVectorIndex for NoopVectorIndex {
         &self,
         vector: &[f32],
         _limit: usize,
-    ) -> Result<Vec<Uuid>, JarvisMemoryError> {
+    ) -> Result<Vec<Uuid>, PorqueMemoryError> {
         if vector.len() != self.dims {
-            return Err(JarvisMemoryError::InvalidState(format!(
+            return Err(PorqueMemoryError::InvalidState(format!(
                 "query vector dims {} mismatch index dims {}",
                 vector.len(),
                 self.dims
@@ -41,16 +41,16 @@ impl MemoryVectorIndex for NoopVectorIndex {
         _id: Uuid,
         vector: Vec<f32>,
         _payload: Value,
-    ) -> Result<(), JarvisMemoryError> {
+    ) -> Result<(), PorqueMemoryError> {
         if vector.len() != self.dims {
-            return Err(JarvisMemoryError::InvalidState(
+            return Err(PorqueMemoryError::InvalidState(
                 "vector dims mismatch".into(),
             ));
         }
         Ok(())
     }
 
-    async fn delete_memory_vector(&self, _id: Uuid) -> Result<(), JarvisMemoryError> {
+    async fn delete_memory_vector(&self, _id: Uuid) -> Result<(), PorqueMemoryError> {
         Ok(())
     }
 

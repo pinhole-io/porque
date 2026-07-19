@@ -1,6 +1,6 @@
 # Memory Layer Runbook
 
-Operational notes for the `jarvis` library crate (`j.a.r.v.i.s/`), which implements Postgres-backed memory,
+Operational notes for the `porque` library crate (`porque/`), which implements Postgres-backed memory,
 Redis hot hints, deterministic retrieval over facts / interactions / patterns, reinforcement, and optional
 semantic-index outbox draining.
 
@@ -9,7 +9,7 @@ Design reference: [`memory-system.md`](memory-system.md) and [`storage-and-ops.m
 ## Layout
 
 ```text
-j.a.r.v.i.s/
+porque/
   Cargo.toml               Cargo feature `qdrant` (on by default)
   migrations/               sqlx migrations
   tests/
@@ -29,15 +29,15 @@ j.a.r.v.i.s/
       noop_hot_cache.rs      in-process hints for tests/dev
       noop_warm_blob.rs      in-process warm JSON blobs for tests/dev
       outbox.rs              drain_memory_outbox
-      traits.rs              JarvisMemoryStore, MemoryVectorIndex, HotContextCache, WarmPathBlobCache
+      traits.rs              PorqueMemoryStore, MemoryVectorIndex, HotContextCache, WarmPathBlobCache
 ```
 
 ## Migrations
 
-From app startup (same pattern as Loom):
+From app startup:
 
 ```rust
-jarvis::run_memory_migrations(&pool).await?;
+porque::run_memory_migrations(&pool).await?;
 ```
 
 Migrations live in [`migrations/`](../migrations/) and create `memories`, `memory_edges`, `contradictions`,
@@ -47,15 +47,15 @@ Migrations live in [`migrations/`](../migrations/) and create `memories`, `memor
 
 Typical URLs (names are suggestions; wire through your crate’s config):
 
-- `DATABASE_URL` or `JARVIS_POSTGRES_URL`: Postgres reachable from the service running migrations.
-- `REDIS_URL` or `JARVIS_REDIS_URL`: optional; used only when wiring `RedisHotCache`.
+- `DATABASE_URL` or `PORQUE_POSTGRES_URL`: Postgres reachable from the service running migrations.
+- `REDIS_URL` or `PORQUE_REDIS_URL`: optional; used only when wiring `RedisHotCache`.
 
 Semantic search is pluggable behind the `MemoryVectorIndex` trait. `qdrant-client` is **enabled by default**
-via the `qdrant` Cargo feature; construct `QdrantMemoryIndex` (`jarvis::storage::QdrantMemoryIndex`; gRPC URL,
+via the `qdrant` Cargo feature; construct `QdrantMemoryIndex` (`porque::storage::QdrantMemoryIndex`; gRPC URL,
 e.g. `http://localhost:6334`) when you want a live index, or use bundled `NoopVectorIndex` and Redis hints +
 lexical `ILIKE` fallback otherwise.
 
-To drop the Qdrant dependency (e.g. minimal builds), depend on `jarvis` with `default-features = false` (and
+To drop the Qdrant dependency (e.g. minimal builds), depend on `porque` with `default-features = false` (and
 do not enable `qdrant`).
 
 ## Retrieval flow (`MemoryRetriever::retrieve`)
@@ -68,7 +68,7 @@ do not enable `qdrant`).
    `RetrieveOpts::goals_cache_key` and a `{ "goals": [GoalRecord, ...] }` envelope sorted to query order and
    capped by `RetrieveOpts::max_goal_items`; otherwise Postgres `fetch_active_goals_by_ids` only.
 3. Optional semantic candidate ids (`MemoryVectorIndex::search_similar`).
-4. Optional Redis hints (`jarvis:hint:{key}` → JSON `[uuid, ...]`); set `RetrieveOpts::redis_hints_degraded_ok` to swallow Redis failures as empty hints.
+4. Optional Redis hints (`porque:hint:{key}` → JSON `[uuid, ...]`); set `RetrieveOpts::redis_hints_degraded_ok` to swallow Redis failures as empty hints.
 5. Hydrate ids from Postgres; if still sparse, `fallback_candidates` with optional lexical snippet.
 6. Exclude **superseded** rows (any other memory lists `supersedes_id` targeting them) and, unless `RetrieveOpts::include_non_stable_memories`, drop `contested` / `restructuring` memories (`filtered_superseded_successor_exists`, `filtered_memory_state` logs).
 7. Filter inactive rows, gate facts/interactions/patterns/artifacts, assemble preliminary scores + logs.
@@ -89,7 +89,7 @@ without tuned FTS dictionaries still behave. Without a lexical string, retrieval
 
 - Call `ensure_collection()` (Cosine vectors) during service startup once you know URL / API key / collection name /
   embedding dimensions aligned with `[RetrievalQuery::query_vector]` and outbox payloads.
-- Duplicate collection errors (“already exists”) are swallowed as success; other errors surface `JarvisMemoryError`.
+- Duplicate collection errors (“already exists”) are swallowed as success; other errors surface `PorqueMemoryError`.
 - Typical env wiring: **`QDRANT_URL`** (`http://host:6334` gRPC), optional **`QDRANT_API_KEY`**, collection label matching the index you pass into `QdrantMemoryIndex::connect`, and **`QDRANT_VECTOR_DIM`** (or your embedding model’s output size).
 
 ## Postgres profile and goals APIs
@@ -101,7 +101,7 @@ On `PostgresMemoryStore`:
 
 ## Graph and contradiction repositories
 
-Implemented on `PostgresMemoryStore` / `JarvisMemoryStore`:
+Implemented on `PostgresMemoryStore` / `PorqueMemoryStore`:
 
 - **`memory_edges`**: `upsert_memory_edge`, `delete_memory_edge`, `fetch_memory_edges_touching`.
 - **`supersedes_id` lookups**: `superseded_targets_among_ids` (used by retrieval to skip outdated rows).
@@ -146,7 +146,7 @@ Wire a nightly/cron/restated job calling `drain_memory_outbox` with your real ve
 ## Local commands
 
 ```bash
-cd j.a.r.v.i.s
+cd porque
 cargo fmt
 cargo test
 cargo test --no-default-features   # type-check without Qdrant client
@@ -155,18 +155,18 @@ cargo test --no-default-features   # type-check without Qdrant client
 Ignored Postgres integration test (writes to your DB):
 
 ```bash
-export DATABASE_URL=postgres://USER:PASSWORD@HOST:5432/jarvis
+export DATABASE_URL=postgres://USER:PASSWORD@HOST:5432/porque
 cargo test --test integration_memory -- --ignored --nocapture
 ```
 
 Optional Postgres smoke (requires reachable DB):
 
 ```bash
-export DATABASE_URL=postgres://USER:PASSWORD@HOST:5432/jarvis
-sqlx migrate run --source j.a.r.v.i.s/migrations
+export DATABASE_URL=postgres://USER:PASSWORD@HOST:5432/porque
+sqlx migrate run --source porque/migrations
 ```
 
-(Use whichever migration runner fits your infra; Rust entrypoint remains `jarvis::run_memory_migrations`.)
+(Use whichever migration runner fits your infra; Rust entrypoint remains `porque::run_memory_migrations`.)
 
 ## Indexed payload normalization
 
@@ -179,7 +179,7 @@ Additional caller fields remain merged for Qdrant payload mirroring.
 
 ## Warm path cache (Redis)
 
-[`RedisWarmBlobCache`](../src/storage/redis_cache.rs) and [`LocalWarmBlobCache`](../src/storage/noop_warm_blob.rs) implement [`WarmPathBlobCache`](../src/storage/traits.rs) using keys `jarvis:warm:{key}` for opaque JSON blobs (profile snapshots, goal bundles, session working-memory DTOs). Redis respects TTL; the in-memory cache ignores TTL semantics.
+[`RedisWarmBlobCache`](../src/storage/redis_cache.rs) and [`LocalWarmBlobCache`](../src/storage/noop_warm_blob.rs) implement [`WarmPathBlobCache`](../src/storage/traits.rs) using keys `porque:warm:{key}` for opaque JSON blobs (profile snapshots, goal bundles, session working-memory DTOs). Redis respects TTL; the in-memory cache ignores TTL semantics.
 
 For retrieval wiring, pass implementations through [`MemoryRetriever::with_warm`](../src/memory/retrieval.rs) and populate `RetrieveOpts::profile_cache_key` / `RetrieveOpts::goals_cache_key` so profile `UserProfileVersion` JSON and `{ "goals": [...] }` bundles can bypass Postgres on hits while still enforcing write-through freshness when the cache misses.
 

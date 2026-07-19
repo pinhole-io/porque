@@ -1,6 +1,6 @@
-# Jarvis Implementation Documentation
+# Porque Implementation Documentation
 
-Engineering guide for the `jarvis` crate and `jarvisd` HTTP service.
+Engineering guide for the `porque` crate and `porqued` HTTP service.
 
 ## Reading order
 
@@ -13,13 +13,11 @@ Engineering guide for the `jarvis` crate and `jarvisd` HTTP service.
 
 ## Current repo reality
 
-The **`jarvis`** crate ships as a standalone personal intelligence system:
+The **`porque`** crate ships as a standalone personal intelligence system:
 
 - **Library** — memory, retrieval, reinforcement, consolidation, artifacts, training outbox
-- **Service** — `jarvisd` binary with HTTP JSON API (`server` feature, on by default)
+- **Service** — `porqued` binary with HTTP JSON API (`server` feature, on by default)
 - **Embed** — `AppState`, `TurnEngine`, and `transport::http::router` for other Rust services
-
-Loom integration (Loki prefetch, tools) remains optional and documented in [loom-integration.md](loom-integration.md).
 
 ## License
 

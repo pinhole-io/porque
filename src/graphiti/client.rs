@@ -8,7 +8,7 @@ use reqwest::Client;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::config::JarvisConfig;
+use crate::config::PorqueConfig;
 
 use super::source::GraphContextSource;
 use super::types::{
@@ -25,7 +25,7 @@ pub struct HttpGraphitiClient {
 }
 
 impl HttpGraphitiClient {
-    pub fn from_config(config: &JarvisConfig) -> Option<Self> {
+    pub fn from_config(config: &PorqueConfig) -> Option<Self> {
         let base_url = config
             .graphiti_url
             .as_ref()?
@@ -107,7 +107,7 @@ impl GraphContextSource for HttpGraphitiClient {
                 uuid: None,
                 role: Some("user".into()),
                 timestamp,
-                source_description: "jarvis turn".into(),
+                source_description: "porque turn".into(),
             },
             GraphMessage {
                 content: assistant_response.to_string(),
@@ -115,7 +115,7 @@ impl GraphContextSource for HttpGraphitiClient {
                 uuid: None,
                 role: Some("assistant".into()),
                 timestamp,
-                source_description: "jarvis turn".into(),
+                source_description: "porque turn".into(),
             },
         ];
         let url = format!("{}/messages", self.base_url);

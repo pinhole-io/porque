@@ -11,9 +11,9 @@ use crate::memory::{
     MemoryState, MemoryType, RetrievalLogEntry, RetrievalQuery, ScoredMemory, UserProfileVersion,
 };
 use crate::storage::{
-    HotContextCache, JarvisMemoryStore, MemoryVectorIndex, PostgresMemoryStore, WarmPathBlobCache,
+    HotContextCache, PorqueMemoryStore, MemoryVectorIndex, PostgresMemoryStore, WarmPathBlobCache,
 };
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
 /// Serialized shape for `[RetrieveOpts::goals_cache_key]` warm-cache entries (`goals` only).
 #[derive(Debug, Serialize, Deserialize)]
@@ -129,7 +129,7 @@ impl MemoryRetriever {
         retrieval_query_id: Uuid,
         session_id: Option<Uuid>,
         opts: RetrieveOpts,
-    ) -> Result<(RetrievalOutput, Vec<RetrievalLogEntry>), JarvisMemoryError> {
+    ) -> Result<(RetrievalOutput, Vec<RetrievalLogEntry>), PorqueMemoryError> {
         let profile_snapshot = if opts.include_latest_profile {
             Self::resolve_profile_snapshot(self.store.clone(), self.warm.clone(), &opts).await?
         } else {
@@ -295,7 +295,7 @@ impl MemoryRetriever {
         store: Arc<PostgresMemoryStore>,
         warm: Option<Arc<dyn WarmPathBlobCache + Send + Sync>>,
         opts: &RetrieveOpts,
-    ) -> Result<Option<UserProfileVersion>, JarvisMemoryError> {
+    ) -> Result<Option<UserProfileVersion>, PorqueMemoryError> {
         match (&warm, &opts.profile_cache_key) {
             (Some(cache), Some(key)) => {
                 if let Some(v) = cache.get_json(key).await? {
@@ -306,7 +306,7 @@ impl MemoryRetriever {
                 let db = store.fetch_latest_profile().await?;
                 if let Some(ref profile) = db {
                     let json = serde_json::to_value(profile).map_err(|e| {
-                        JarvisMemoryError::InvalidState(format!("profile serde: {e}"))
+                        PorqueMemoryError::InvalidState(format!("profile serde: {e}"))
                     })?;
                     cache
                         .set_json(key.as_str(), json, opts.warm_cache_ttl_secs)
@@ -323,7 +323,7 @@ impl MemoryRetriever {
         warm: Option<Arc<dyn WarmPathBlobCache + Send + Sync>>,
         query: &RetrievalQuery,
         opts: &RetrieveOpts,
-    ) -> Result<Vec<GoalRecord>, JarvisMemoryError> {
+    ) -> Result<Vec<GoalRecord>, PorqueMemoryError> {
         if query.active_goal_ids.is_empty() || opts.max_goal_items == 0 {
             return Ok(Vec::new());
         }
@@ -342,7 +342,7 @@ impl MemoryRetriever {
                 g.truncate(opts.max_goal_items);
                 let env =
                     serde_json::to_value(GoalsCacheEnvelope { goals: g.clone() }).map_err(|e| {
-                        JarvisMemoryError::InvalidState(format!("goals cache serde: {e}"))
+                        PorqueMemoryError::InvalidState(format!("goals cache serde: {e}"))
                     })?;
                 cache
                     .set_json(key.as_str(), env, opts.warm_cache_ttl_secs)
@@ -618,7 +618,7 @@ fn filter_and_precursor_logs(
     session_id: Option<Uuid>,
     superseded: &HashSet<Uuid>,
     hide_non_stable: bool,
-) -> Result<(Vec<ScoredMemory>, Vec<RetrievalLogEntry>), JarvisMemoryError> {
+) -> Result<(Vec<ScoredMemory>, Vec<RetrievalLogEntry>), PorqueMemoryError> {
     let anchor = query.temporal_anchor;
 
     let question = format!(
@@ -808,7 +808,7 @@ pub fn reconcile_pattern_preferences(
     retrieval_query_id: Uuid,
     session_id: Option<Uuid>,
     logs: &mut Vec<RetrievalLogEntry>,
-) -> Result<Vec<ScoredMemory>, JarvisMemoryError> {
+) -> Result<Vec<ScoredMemory>, PorqueMemoryError> {
     let explicit = derive_explicit_voice(query).or(prior_explicit_voice);
 
     let mut patterns = Vec::<ScoredMemory>::new();
@@ -904,8 +904,8 @@ mod tests {
     #[test]
     fn lexical_overlap_scoring() {
         let s = lexical_overlap(
-            "rust loom memory architecture",
-            "we discussed loom memory rust",
+            "rust porque memory architecture",
+            "we discussed porque memory rust",
         );
         assert!(s > 0.35);
     }
@@ -967,7 +967,7 @@ mod tests {
 
         let qr = RetrievalQuery {
             query_vector: vec![],
-            embedding_source_text: "loom".into(),
+            embedding_source_text: "porque".into(),
             temporal_anchor: Utc::now(),
             mode: None,
             topic_domain: None,

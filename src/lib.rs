@@ -1,4 +1,4 @@
-//! Jarvis personal intelligence: memory, turns, retrieval, consolidation.
+//! Porque personal intelligence: memory, turns, retrieval, consolidation.
 //!
 //! See `docs/memory-system.md`, `docs/memory-runbook.md`, and `docs/architecture.md`.
 
@@ -30,10 +30,10 @@ pub mod turn;
 #[cfg(feature = "scenario-harness")]
 pub mod scenario_harness;
 
-pub use error::JarvisMemoryError;
+pub use error::PorqueMemoryError;
 
 #[cfg(feature = "server")]
-pub use error::JarvisError;
+pub use error::PorqueError;
 
 use sqlx::PgPool;
 

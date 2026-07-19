@@ -3,7 +3,7 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AuditEvent {
@@ -21,7 +21,7 @@ pub async fn record_audit_event(
     pool: &PgPool,
     turn_id: Option<Uuid>,
     event: AuditEvent,
-) -> Result<Uuid, JarvisMemoryError> {
+) -> Result<Uuid, PorqueMemoryError> {
     let id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO audit_events

@@ -1,4 +1,4 @@
-//! Full end-to-end walkthrough of the standalone Jarvis system (in-process via [`AppState`]).
+//! Full end-to-end walkthrough of the standalone Porque system (in-process via [`AppState`]).
 //!
 //! Covers: memory seed, session, LLM turns, feedback/reinforcement, audit, artifacts,
 //! consolidation, profile apply, and training outbox drain.
@@ -8,40 +8,40 @@
 //! Re-running may skip nightly consolidation if the same idempotency window already completed.
 //!
 //! ```text
-//! export JARVIS_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/jarvis
+//! export PORQUE_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/porque
 //! export OPENAI_API_KEY=sk-...
-//! export JARVIS_TURNS_ENABLED=1
+//! export PORQUE_TURNS_ENABLED=1
 //! cargo run --example full_stack_demo
 //! ```
 
 use chrono::Utc;
 use uuid::Uuid;
 
-use jarvis::artifacts::CreateArtifactRequest;
-use jarvis::audit::{record_audit_event, AuditEvent};
-use jarvis::config::JarvisConfig;
-use jarvis::consolidation::pattern_extract::apply_profile_candidate;
-use jarvis::consolidation::{run_job, ConsolidationJob};
-use jarvis::memory::MemoryType;
-use jarvis::storage::{JarvisMemoryStore, UpsertGoal, UpsertMemory};
-use jarvis::training::outbox::{drain_training_outbox, load_signal_weights};
-use jarvis::turn::types::{CreateTurnRequest, SubmitFeedbackRequest};
-use jarvis::AppState;
+use porque::artifacts::CreateArtifactRequest;
+use porque::audit::{record_audit_event, AuditEvent};
+use porque::config::PorqueConfig;
+use porque::consolidation::pattern_extract::apply_profile_candidate;
+use porque::consolidation::{run_job, ConsolidationJob};
+use porque::memory::MemoryType;
+use porque::storage::{PorqueMemoryStore, UpsertGoal, UpsertMemory};
+use porque::training::outbox::{drain_training_outbox, load_signal_weights};
+use porque::turn::types::{CreateTurnRequest, SubmitFeedbackRequest};
+use porque::AppState;
 
 const SEED_TOKEN: &str = "full_stack_demo_seed";
-const GOAL_STATEMENT: &str = "Understand how Jarvis full_stack_demo works end to end";
+const GOAL_STATEMENT: &str = "Understand how Porque full_stack_demo works end to end";
 
 fn step(n: u32, label: &str) {
     println!("\n=== [{n}] {label} ===");
 }
 
 async fn seed_memory(state: &AppState) -> Result<(Uuid, Uuid), Box<dyn std::error::Error>> {
-    let fact_id = JarvisMemoryStore::upsert_memory(
+    let fact_id = PorqueMemoryStore::upsert_memory(
         state.memory_store.as_ref(),
         UpsertMemory {
             id: None,
             content: format!(
-                "Jarvis is a standalone personal intelligence system. {SEED_TOKEN} demo fact."
+                "Porque is a standalone personal intelligence system. {SEED_TOKEN} demo fact."
             ),
             summary: Some("full_stack_demo seed fact".into()),
             memory_type: MemoryType::Fact,
@@ -60,7 +60,7 @@ async fn seed_memory(state: &AppState) -> Result<(Uuid, Uuid), Box<dyn std::erro
     )
     .await?;
 
-    let goal_id = JarvisMemoryStore::upsert_goal(
+    let goal_id = PorqueMemoryStore::upsert_goal(
         state.memory_store.as_ref(),
         UpsertGoal {
             id: None,
@@ -81,7 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut checklist: Vec<&str> = Vec::new();
 
     step(1, "Build AppState (config, migrations, retrieval wiring)");
-    let config = JarvisConfig::from_env()?;
+    let config = PorqueConfig::from_env()?;
     let state = AppState::build(config).await?;
     checklist.push("AppState");
     println!("ready");
@@ -109,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             session.id,
             CreateTurnRequest {
                 input: format!(
-                    "Explain what Jarvis is and how {SEED_TOKEN} relates to personal intelligence."
+                    "Explain what Porque is and how {SEED_TOKEN} relates to personal intelligence."
                 ),
                 modality: "text".into(),
                 explicit_instruction: Some("Answer in two short paragraphs.".into()),
@@ -191,7 +191,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .process_turn(
             session.id,
             CreateTurnRequest {
-                input: "What did we just discuss about Jarvis and the demo goal?".into(),
+                input: "What did we just discuss about Porque and the demo goal?".into(),
                 modality: "text".into(),
                 explicit_instruction: None,
                 active_goal_ids: vec![goal_id],

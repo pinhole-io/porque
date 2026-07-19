@@ -1,8 +1,8 @@
 //! Postgres integration tests. Requires `DATABASE_URL`.
 //!
 //! ```text
-//! export DATABASE_URL=postgres://USER:PASSWORD@HOST:5432/jarvis
-//! cargo test -p jarvis --test integration_memory -- --ignored --nocapture
+//! export DATABASE_URL=postgres://USER:PASSWORD@HOST:5432/porque
+//! cargo test -p porque --test integration_memory -- --ignored --nocapture
 //! ```
 
 use std::sync::Arc;
@@ -12,17 +12,17 @@ use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
-use jarvis::memory::reinforcement::reinforce_pathway;
-use jarvis::memory::MemoryEdgeType;
-use jarvis::memory::UserProfileVersion;
-use jarvis::memory::{MemoryRetriever, MemoryType, PathwayOutcome, RetrievalQuery, RetrieveOpts};
-use jarvis::run_memory_migrations;
-use jarvis::storage::finalize_memory_qdrant_payload;
-use jarvis::storage::traits::{
-    ContradictionResolve, InsertProfileVersion, JarvisMemoryStore, UpsertContradictionEntry,
+use porque::memory::reinforcement::reinforce_pathway;
+use porque::memory::MemoryEdgeType;
+use porque::memory::UserProfileVersion;
+use porque::memory::{MemoryRetriever, MemoryType, PathwayOutcome, RetrievalQuery, RetrieveOpts};
+use porque::run_memory_migrations;
+use porque::storage::finalize_memory_qdrant_payload;
+use porque::storage::traits::{
+    ContradictionResolve, InsertProfileVersion, PorqueMemoryStore, UpsertContradictionEntry,
     UpsertGoal, UpsertMemory, UpsertMemoryEdge,
 };
-use jarvis::storage::{
+use porque::storage::{
     HotContextCache, LocalHotCache, LocalWarmBlobCache, MemoryVectorIndex, NoopVectorIndex,
     PostgresMemoryStore, WarmPathBlobCache,
 };

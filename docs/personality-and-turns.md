@@ -1,16 +1,16 @@
 # Personality And Turns
 
-Jarvis behavior is produced by a harness before it is model-native. The harness
+Porque behavior is produced by a harness before it is model-native. The harness
 assembles stable character, user profile, mode, memory, goals, and the current
 input into a repeatable turn structure.
 
 ## Two-Layer Personality
 
-Jarvis has two separate layers.
+Porque has two separate layers.
 
 ## Stable Character
 
-Stable character defines who Jarvis is. It is immutable at runtime and must not
+Stable character defines who Porque is. It is immutable at runtime and must not
 be changed by feedback, consolidation, or user preference.
 
 Implementation requirements:
@@ -31,7 +31,7 @@ Non-negotiable traits from the SDD:
 
 ## User Profile
 
-The user profile defines how Jarvis expresses itself with this user. It is
+The user profile defines how Porque expresses itself with this user. It is
 learned, contextual, versioned, and rollbackable.
 
 Profile entries should include:
@@ -70,22 +70,19 @@ Required order:
 6. Last few turns.
 7. Current input and explicit instructions.
 
-Rust library helper for markdown covering step **4** (ranked memories, optional hydrated active goals, optional profile snapshot, degraded status): `jarvis::memory::format_retrieval_output_markdown` (`j.a.r.v.i.s/src/memory/prompt_markdown.rs`), taking a `RetrievalOutput` from `MemoryRetriever::retrieve`. Stable character SSOT prose lives in `jarvis::persona::STABLE_CHARACTER`; **loom** composes it into Loki **`AgentSpec`** via `loom_rs::loki_chat::compose_loki_jarvis_persona` + tooling appendix. Recent-turn transcript prefers **`Conversation.messages`** (superglue)—see demo env **`LOKI_JARVIS_HISTORY_JSON`** (`loom/examples/loki_jarvis_memory_turn.rs`).
+Rust library helper for markdown covering step **4** (ranked memories, optional hydrated active goals, optional profile snapshot, degraded status): `porque::memory::format_retrieval_output_markdown` (`porque/src/memory/prompt_markdown.rs`), taking a `RetrievalOutput` from `MemoryRetriever::retrieve`. Stable character SSOT prose lives in `porque::persona::STABLE_CHARACTER`. Recent-turn transcript prefers **`Conversation.messages`** (superglue).
 
-## Runtime mapping (loom / superglue today)
+## Runtime mapping (porque / superglue today)
 
-Orchestration is **Loki-first**: the interactive harness lives in **`loom`** (CLI, gRPC, Matrix assistant); the **`jarvis`** crate remains the memory SSOT (Postgres + optional Redis/Qdrant). A future **`loom_client`** inside Jarvis is optional follow-up—not required for prefetch.
+The **`porque`** crate is the memory and personality SSOT (Postgres + optional Redis/Qdrant). The **`porqued`** HTTP service and in-process turn harness assemble prompts and call **`superglue`**.
 
 | Spec layer | Where it lives |
 | --- | --- |
-| Stable character | `jarvis::persona::STABLE_CHARACTER`; **loom**: `compose_loki_jarvis_persona()` + **`loki_agent_spec().compile_system_prompt()`** (persona-only base; tooling appendix rebuilt per turn) |
-| Registered tools appendix | **`loki_registered_tools_prompt_appendix`** merged into **`system_prompt` every turn |
-| Mode modifier | **`LOKI_JARVIS_MODE_DEFAULT`** (v1 **`execution`**) emitted as **`## Mode modifier`** ahead of prefetch markdown |
-| User profile + memory + hydrated goals | **`JarvisMemoryFacade.prefetch_turn`** → **`format_retrieval_output_markdown`** when **`JARVIS_DATABASE_URL`** is set |
-| Conditional “prefetch hint” Agent block | **`JARVIS_PREFETCH_HINT_MARKDOWN`** appended only when the prefetch bundle is **substantive** (avoid lying when DB is unset/degraded-empty) |
-| Restructuring / degraded | **`restructuring_supplement_md`** after memory markdown when flags apply |
-| Recent turns | **`conversation_markdown_snapshot`** from **`Conversation.messages`** (tail) appended under **`## Recent conversation`** in **`system_prompt`**; Matrix never duplicates this into the synced message body |
-| Tool / prefetch alignment | **`loki_tool_session`** carries **`session_id`** + markdown context; prefetch correlation UUID aligns with **`jarvis_*`** reinforcement |
+| Stable character | `porque::persona::STABLE_CHARACTER` |
+| Mode modifier | Turn harness mode detection → **`## Mode modifier`** in assembled prompt |
+| User profile + memory + hydrated goals | `MemoryRetriever::retrieve` → **`format_retrieval_output_markdown`** |
+| Restructuring / degraded | Restructuring supplement after memory markdown when flags apply |
+| Recent turns | Conversation message tail under **`## Recent conversation`** |
 
 Explicit current instructions are part of the current input and can shape style
 inside stable-character bounds.
@@ -114,24 +111,18 @@ exploration for ambiguous design questions and execution for direct commands.
 ```mermaid
 sequenceDiagram
     participant Client
-    participant Jarvis
+    participant Porque
     participant Memory
-    participant Loom
     participant Store
 
-    Client->>Jarvis: Input
-    Jarvis->>Jarvis: Normalize and detect mode
-    Jarvis->>Memory: Retrieve profile, goals, memories
-    Memory-->>Jarvis: Context packet
-    Jarvis->>Jarvis: Assemble prompt
-    alt Direct response
-        Jarvis->>Jarvis: Generate answer
-    else Delegated execution
-        Jarvis->>Loom: Start or query task
-        Loom-->>Jarvis: Task result or reference
-    end
-    Jarvis->>Store: Persist turn, signals, memory writes
-    Jarvis-->>Client: Response
+    Client->>Porque: Input
+    Porque->>Porque: Normalize and detect mode
+    Porque->>Memory: Retrieve profile, goals, memories
+    Memory-->>Porque: Context packet
+    Porque->>Porque: Assemble prompt
+    Porque->>Porque: Generate answer via superglue
+    Porque->>Store: Persist turn, signals, memory writes
+    Porque-->>Client: Response
 ```
 
 Turn record fields:
@@ -147,13 +138,12 @@ Turn record fields:
 - Response.
 - Inner states expressed.
 - Memory writes and goal updates.
-- Loom tasks.
 - Feedback signal.
 - Timestamp.
 
 ## Inner Life Expressions
 
-Jarvis may express functional states only when they are actually active in the
+Porque may express functional states only when they are actually active in the
 harness output. They should be sparse, honest, and calibrated by feedback.
 
 Allowed categories:
@@ -212,7 +202,7 @@ apply a constrained rewrite. Repeated drift should be logged for evaluation.
 
 ## Pushback
 
-Jarvis should push back when the current request conflicts with:
+Porque should push back when the current request conflicts with:
 
 - A known user goal.
 - A prior failed attempt.
@@ -229,5 +219,5 @@ banner.
   structs rendered to text, or a hybrid.
 - Whether drift handling regenerates through the model or performs a deterministic
   post-process for narrow violations.
-- How often Jarvis should ask periodic reflection questions during early use.
+- How often Porque should ask periodic reflection questions during early use.
 - How inner-state metadata is produced before there is a trained model.

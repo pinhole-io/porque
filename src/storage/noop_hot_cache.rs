@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::storage::traits::HotContextCache;
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
 #[derive(Clone, Default)]
 pub struct LocalHotCache {
@@ -16,11 +16,11 @@ pub struct LocalHotCache {
 
 #[async_trait]
 impl HotContextCache for LocalHotCache {
-    async fn get_hint_ids(&self, key: &str) -> Result<Option<Vec<Uuid>>, JarvisMemoryError> {
+    async fn get_hint_ids(&self, key: &str) -> Result<Option<Vec<Uuid>>, PorqueMemoryError> {
         let guard = self
             .inner
             .lock()
-            .map_err(|_| JarvisMemoryError::Redis("hints mutex poisoned".into()))?;
+            .map_err(|_| PorqueMemoryError::Redis("hints mutex poisoned".into()))?;
         Ok(guard.get(key).cloned())
     }
 
@@ -29,11 +29,11 @@ impl HotContextCache for LocalHotCache {
         key: &str,
         ids: &[Uuid],
         _ttl_secs: u64,
-    ) -> Result<(), JarvisMemoryError> {
+    ) -> Result<(), PorqueMemoryError> {
         let mut guard = self
             .inner
             .lock()
-            .map_err(|_| JarvisMemoryError::Redis("hints mutex poisoned".into()))?;
+            .map_err(|_| PorqueMemoryError::Redis("hints mutex poisoned".into()))?;
         guard.insert(key.to_string(), ids.to_vec());
         Ok(())
     }

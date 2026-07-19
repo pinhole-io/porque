@@ -13,9 +13,9 @@ use crate::memory::{
 use crate::storage::index_payload::finalize_memory_qdrant_payload;
 use crate::storage::traits::{
     ContradictionResolve, IndexOutboxItem, InsertProfileVersion, InsertSuccessorHint,
-    JarvisMemoryStore, UpsertContradictionEntry, UpsertGoal, UpsertMemory, UpsertMemoryEdge,
+    PorqueMemoryStore, UpsertContradictionEntry, UpsertGoal, UpsertMemory, UpsertMemoryEdge,
 };
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
 #[derive(Debug, Clone, FromRow)]
 struct MemorySqlRow {
@@ -39,9 +39,9 @@ struct MemorySqlRow {
 }
 
 impl MemorySqlRow {
-    fn into_record(self) -> Result<MemoryRecord, JarvisMemoryError> {
+    fn into_record(self) -> Result<MemoryRecord, PorqueMemoryError> {
         let mt = MemoryType::parse(&self.memory_type).ok_or_else(|| {
-            JarvisMemoryError::InvalidState(format!("bad memory_type {}", self.memory_type))
+            PorqueMemoryError::InvalidState(format!("bad memory_type {}", self.memory_type))
         })?;
         let st = MemoryState::parse(&self.state).unwrap_or(MemoryState::Stable);
         let applies = self
@@ -131,9 +131,9 @@ struct EdgeSqlRow {
 }
 
 impl EdgeSqlRow {
-    fn into_edge(self) -> Result<MemoryEdge, JarvisMemoryError> {
+    fn into_edge(self) -> Result<MemoryEdge, PorqueMemoryError> {
         let et = MemoryEdgeType::parse(&self.edge_type).ok_or_else(|| {
-            JarvisMemoryError::InvalidState(format!("unknown memory edge_type {}", self.edge_type,))
+            PorqueMemoryError::InvalidState(format!("unknown memory edge_type {}", self.edge_type,))
         })?;
         Ok(MemoryEdge {
             from_id: self.from_id,
@@ -203,7 +203,7 @@ impl PostgresMemoryStore {
         e: E,
         mid: Uuid,
         payload: serde_json::Value,
-    ) -> Result<(), JarvisMemoryError>
+    ) -> Result<(), PorqueMemoryError>
     where
         E: Executor<'e, Database = Postgres>,
     {
@@ -226,7 +226,7 @@ impl PostgresMemoryStore {
     async fn fetch_one_tx(
         tx: &mut Transaction<'_, Postgres>,
         id: Uuid,
-    ) -> Result<Option<MemorySqlRow>, JarvisMemoryError> {
+    ) -> Result<Option<MemorySqlRow>, PorqueMemoryError> {
         let row =
             sqlx::query_as::<_, MemorySqlRow>(r#"SELECT * FROM memories WHERE id = $1 FOR UPDATE"#)
                 .bind(id)
@@ -237,8 +237,8 @@ impl PostgresMemoryStore {
 }
 
 #[async_trait]
-impl JarvisMemoryStore for PostgresMemoryStore {
-    async fn upsert_memory(&self, mem: UpsertMemory) -> Result<Uuid, JarvisMemoryError> {
+impl PorqueMemoryStore for PostgresMemoryStore {
+    async fn upsert_memory(&self, mem: UpsertMemory) -> Result<Uuid, PorqueMemoryError> {
         let id = mem.id.unwrap_or_else(Uuid::new_v4);
         let valid_from = mem.valid_from.unwrap_or_else(Utc::now);
 
@@ -292,7 +292,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
         Ok(id)
     }
 
-    async fn fetch_memories(&self, ids: &[Uuid]) -> Result<Vec<MemoryRecord>, JarvisMemoryError> {
+    async fn fetch_memories(&self, ids: &[Uuid]) -> Result<Vec<MemoryRecord>, PorqueMemoryError> {
         if ids.is_empty() {
             return Ok(vec![]);
         }
@@ -309,7 +309,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
         anchor: DateTime<Utc>,
         lexical: Option<&str>,
         limit: i64,
-    ) -> Result<Vec<MemoryRecord>, JarvisMemoryError> {
+    ) -> Result<Vec<MemoryRecord>, PorqueMemoryError> {
         let lexical = lexical.map(|s| s.trim()).filter(|s| !s.is_empty());
         let rows = match lexical {
             Some(l) => {
@@ -371,7 +371,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
     async fn append_retrieval_logs(
         &self,
         rows: &[RetrievalLogEntry],
-    ) -> Result<(), JarvisMemoryError> {
+    ) -> Result<(), PorqueMemoryError> {
         for r in rows {
             sqlx::query(
                 r#"INSERT INTO retrieval_log (
@@ -396,7 +396,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
         correction_hint: Option<InsertSuccessorHint>,
         query_correlation_id: Option<Uuid>,
         session_id: Option<Uuid>,
-    ) -> Result<(), JarvisMemoryError> {
+    ) -> Result<(), PorqueMemoryError> {
         match outcome {
             PathwayOutcome::Retrieved => {
                 sqlx::query(
@@ -451,7 +451,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
 
                 let Some(prev) = prev else {
                     tx.rollback().await?;
-                    return Err(JarvisMemoryError::MemoryNotFound(memory_id));
+                    return Err(PorqueMemoryError::MemoryNotFound(memory_id));
                 };
 
                 if let Some(h) = correction_hint {
@@ -507,7 +507,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
     async fn peek_index_outbox(
         &self,
         batch: i64,
-    ) -> Result<Vec<IndexOutboxItem>, JarvisMemoryError> {
+    ) -> Result<Vec<IndexOutboxItem>, PorqueMemoryError> {
         let rows = sqlx::query_as::<_, IndexOutboxSqlRow>(
             r#"SELECT id, memory_id, op, payload
                      FROM memory_index_outbox
@@ -533,7 +533,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
     async fn mark_outbox_processed_ids(
         &self,
         outbox_row_ids: &[i64],
-    ) -> Result<(), JarvisMemoryError> {
+    ) -> Result<(), PorqueMemoryError> {
         if outbox_row_ids.is_empty() {
             return Ok(());
         }
@@ -547,7 +547,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
         Ok(())
     }
 
-    async fn fetch_latest_profile(&self) -> Result<Option<UserProfileVersion>, JarvisMemoryError> {
+    async fn fetch_latest_profile(&self) -> Result<Option<UserProfileVersion>, PorqueMemoryError> {
         let row = sqlx::query_as::<_, ProfileSqlRow>(
             r#"SELECT id, version, profile_data, derived_from, created_at, supersedes_id
                      FROM user_profile
@@ -562,7 +562,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
     async fn insert_profile_version(
         &self,
         row: InsertProfileVersion,
-    ) -> Result<Uuid, JarvisMemoryError> {
+    ) -> Result<Uuid, PorqueMemoryError> {
         let id = row.id.unwrap_or_else(Uuid::new_v4);
         let out = sqlx::query_scalar::<_, Uuid>(
             r#"INSERT INTO user_profile (
@@ -584,7 +584,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
         Ok(out)
     }
 
-    async fn upsert_goal(&self, row: UpsertGoal) -> Result<Uuid, JarvisMemoryError> {
+    async fn upsert_goal(&self, row: UpsertGoal) -> Result<Uuid, PorqueMemoryError> {
         let id = row.id.unwrap_or_else(Uuid::new_v4);
         let out = sqlx::query_scalar::<_, Uuid>(
             r#"INSERT INTO goals (
@@ -613,7 +613,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
     async fn fetch_active_goals_by_ids(
         &self,
         ids: &[Uuid],
-    ) -> Result<Vec<GoalRecord>, JarvisMemoryError> {
+    ) -> Result<Vec<GoalRecord>, PorqueMemoryError> {
         if ids.is_empty() {
             return Ok(vec![]);
         }
@@ -632,7 +632,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
     async fn fetch_latest_active_goals(
         &self,
         limit: i64,
-    ) -> Result<Vec<GoalRecord>, JarvisMemoryError> {
+    ) -> Result<Vec<GoalRecord>, PorqueMemoryError> {
         if limit <= 0 {
             return Ok(Vec::new());
         }
@@ -652,7 +652,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
     async fn superseded_targets_among_ids(
         &self,
         ids: &[Uuid],
-    ) -> Result<Vec<Uuid>, JarvisMemoryError> {
+    ) -> Result<Vec<Uuid>, PorqueMemoryError> {
         if ids.is_empty() {
             return Ok(vec![]);
         }
@@ -667,7 +667,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
         .await?)
     }
 
-    async fn upsert_memory_edge(&self, row: UpsertMemoryEdge) -> Result<(), JarvisMemoryError> {
+    async fn upsert_memory_edge(&self, row: UpsertMemoryEdge) -> Result<(), PorqueMemoryError> {
         sqlx::query(
             r#"INSERT INTO memory_edges (from_id, to_id, edge_type, weight)
                      VALUES ($1,$2,$3,$4)
@@ -688,7 +688,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
         from_id: Uuid,
         to_id: Uuid,
         edge_type: MemoryEdgeType,
-    ) -> Result<(), JarvisMemoryError> {
+    ) -> Result<(), PorqueMemoryError> {
         sqlx::query(
             r#"DELETE FROM memory_edges
                WHERE from_id = $1 AND to_id = $2 AND edge_type = $3"#,
@@ -704,7 +704,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
     async fn fetch_memory_edges_touching(
         &self,
         memory_id: Uuid,
-    ) -> Result<Vec<MemoryEdge>, JarvisMemoryError> {
+    ) -> Result<Vec<MemoryEdge>, PorqueMemoryError> {
         let rows = sqlx::query_as::<_, EdgeSqlRow>(
             r#"SELECT from_id, to_id, edge_type, weight
                      FROM memory_edges
@@ -719,7 +719,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
     async fn insert_contradiction(
         &self,
         row: UpsertContradictionEntry,
-    ) -> Result<Uuid, JarvisMemoryError> {
+    ) -> Result<Uuid, PorqueMemoryError> {
         let id = sqlx::query_scalar::<_, Uuid>(
             r#"INSERT INTO contradictions (memory_a_id, memory_b_id, domain, state, detected_at)
                        VALUES ($1,$2,$3,$4,NOW())
@@ -738,7 +738,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
         &self,
         memory_id: Uuid,
         include_resolved: bool,
-    ) -> Result<Vec<ContradictionRecord>, JarvisMemoryError> {
+    ) -> Result<Vec<ContradictionRecord>, PorqueMemoryError> {
         let rows = if include_resolved {
             sqlx::query_as::<_, ContradictionSqlRow>(
                 r#"SELECT id, memory_a_id, memory_b_id, domain, state, resolution,
@@ -770,7 +770,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
     async fn fetch_active_contradictions_touching_any(
         &self,
         ids: &[Uuid],
-    ) -> Result<Vec<ContradictionRecord>, JarvisMemoryError> {
+    ) -> Result<Vec<ContradictionRecord>, PorqueMemoryError> {
         if ids.is_empty() {
             return Ok(vec![]);
         }
@@ -793,7 +793,7 @@ impl JarvisMemoryStore for PostgresMemoryStore {
         &self,
         id: Uuid,
         hint: ContradictionResolve,
-    ) -> Result<(), JarvisMemoryError> {
+    ) -> Result<(), PorqueMemoryError> {
         let mark_resolved = hint.state.eq_ignore_ascii_case("resolved");
         sqlx::query(
             r#"UPDATE contradictions

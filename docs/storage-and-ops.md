@@ -1,6 +1,6 @@
 # Storage And Operations
 
-Jarvis storage has four roles: source of truth, semantic retrieval, hot working
+Porque storage has four roles: source of truth, semantic retrieval, hot working
 memory, and append-only analytics/training. Keep these roles separate even when
 the first implementation starts small.
 
@@ -18,7 +18,7 @@ from source records where practical.
 
 ## Postgres
 
-Postgres stores durable Jarvis state:
+Postgres stores durable Porque state:
 
 - Sessions and turns.
 - User profile versions.
@@ -53,7 +53,7 @@ Index records should include:
 - Validity metadata needed for prefiltering.
 - Embedding model and version.
 
-Jarvis should tolerate Qdrant being unavailable by falling back to Postgres text
+Porque should tolerate Qdrant being unavailable by falling back to Postgres text
 search or recent-context-only behavior, depending on the request.
 
 ## Redis
@@ -68,7 +68,7 @@ Redis stores hot, rebuildable state:
 - Rate-limit or deduplication keys if needed.
 
 Redis data must not be the only copy of durable memory. If Redis is lost,
-Jarvis should rebuild hot state from Postgres and continue with slower
+Porque should rebuild hot state from Postgres and continue with slower
 retrieval.
 
 ## ClickHouse
@@ -138,7 +138,7 @@ action:
 - Credentials.
 - Financial information.
 - Health information.
-- Private messages not directed at Jarvis.
+- Private messages not directed at Porque.
 - Secrets or tokens.
 
 ## Audit Log
@@ -148,7 +148,6 @@ Audit records should include:
 - Action type.
 - Description.
 - Domain.
-- Loom task id, if any.
 - Autonomy level.
 - Whether the user confirmed.
 - Outcome.
@@ -175,7 +174,6 @@ Migration rules:
 
 | Failure | Behavior |
 | --- | --- |
-| Loom unavailable | Conversation continues; execution requests become queued or failed task references |
 | Postgres unavailable | Reject stateful turns; health is not ready |
 | Qdrant unavailable | Fall back to Postgres text/recent context |
 | Redis unavailable | Rebuild hot context from Postgres; expect higher latency |
@@ -193,7 +191,6 @@ Minimum metrics:
 - Retrieval latency.
 - Model latency.
 - `superglue` request failures.
-- Loom delegation latency.
 - Retrieval candidate count.
 - Retrieval miss count.
 - Correction rate by domain.
@@ -208,7 +205,6 @@ Minimum traces:
 - Mode.
 - Profile version.
 - Retrieval query id.
-- Loom task id.
 - Restructuring state.
 
 ## Backups And Rollback

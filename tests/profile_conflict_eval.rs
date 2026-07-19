@@ -1,6 +1,6 @@
 //! Explicit instruction should override conflicting pattern preferences in retrieval.
 
-use jarvis::memory::{
+use porque::memory::{
     reconcile_pattern_preferences, ContextCondition, ExplicitVoice, MemoryRecord, MemoryState,
     MemoryType, RetrievalQuery, ScoredMemory,
 };

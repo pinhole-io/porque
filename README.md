@@ -1,6 +1,6 @@
-# j.a.r.v.i.s
+# porque
 
-Standalone personal intelligence system: durable memory, turn harness, HTTP API, consolidation, and optional analytics. Execution of external agents/tools stays out of scope — Jarvis owns identity, memory, profile, goals, retrieval, and conversation policy.
+Standalone personal intelligence system: durable memory, turn harness, HTTP API, consolidation, and optional analytics. Execution of external agents/tools stays out of scope — Porque owns identity, memory, profile, goals, retrieval, and conversation policy.
 
 **MSRV:** Rust 1.75 (`rust-version` in `Cargo.toml`)
 
@@ -12,8 +12,8 @@ Standalone personal intelligence system: durable memory, turn harness, HTTP API,
 | Retrieval pipeline | Implemented — semantic hints, Redis hints, lexical fallback, budget assembly, conflict resolution |
 | Reinforcement | Implemented — `reinforce_pathway` updates importance and successor rows |
 | Vector index | Implemented behind `MemoryVectorIndex` — `QdrantMemoryIndex` (default feature) or `NoopVectorIndex` |
-| Stable character | Implemented — `jarvis::persona::STABLE_CHARACTER` from `prompts/stable_character.md` |
-| HTTP service (`jarvisd`) | Implemented — sessions, turns, feedback, artifacts, admin consolidation |
+| Stable character | Implemented — `porque::persona::STABLE_CHARACTER` from `prompts/stable_character.md` |
+| HTTP service (`porqued`) | Implemented — sessions, turns, feedback, artifacts, admin consolidation |
 | Turn harness | Implemented — mode detection, prompt assembly, superglue LLM, interaction memory writes |
 | Consolidation | Implemented — nightly/weekly jobs, profile candidates, restructuring metrics |
 | Training outbox | Implemented — Postgres outbox; optional ClickHouse drainer (`clickhouse` feature) |
@@ -22,10 +22,10 @@ Standalone personal intelligence system: durable memory, turn harness, HTTP API,
 ## Crate layout
 
 ```text
-j.a.r.v.i.s/
+porque/
   Cargo.toml              # features: qdrant, server (default), clickhouse, scenario-harness
   src/
-    bin/jarvisd.rs        # HTTP service
+    bin/porqued.rs        # HTTP service
     app/                  # AppState wiring
     transport/http.rs     # embeddable axum router
     turn/                 # TurnEngine, feedback
@@ -50,17 +50,17 @@ From the monorepo root:
 docker compose --profile infra up -d
 ```
 
-Use a **dedicated Jarvis database** (`JARVIS_DATABASE_URL` or `DATABASE_URL`).
+Use a **dedicated Porque database** (`PORQUE_DATABASE_URL` or `DATABASE_URL`).
 
 ## Quick start — HTTP service
 
 ```bash
-cd j.a.r.v.i.s
-export JARVIS_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/jarvis
+cd porque
+export PORQUE_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/porque
 export OPENAI_API_KEY=sk-...
-export JARVIS_TURNS_ENABLED=1
+export PORQUE_TURNS_ENABLED=1
 
-cargo run --bin jarvisd
+cargo run --bin porqued
 ```
 
 Create a session and run a turn:
@@ -69,7 +69,7 @@ Create a session and run a turn:
 SESSION=$(curl -s -X POST http://127.0.0.1:8080/v1/sessions -H 'Content-Type: application/json' -d '{}' | jq -r .session_id)
 curl -s -X POST "http://127.0.0.1:8080/v1/sessions/$SESSION/turns" \
   -H 'Content-Type: application/json' \
-  -d '{"input":"What is Jarvis?"}' | jq .
+  -d '{"input":"What is Porque?"}' | jq .
 ```
 
 Health:
@@ -84,35 +84,35 @@ curl -s http://127.0.0.1:8080/ready
 Single in-process run through memory, turns, feedback, audit, artifacts, consolidation, and training outbox:
 
 ```bash
-cd j.a.r.v.i.s
-export JARVIS_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/jarvis
+cd porque
+export PORQUE_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/porque
 export OPENAI_API_KEY=sk-...
-export JARVIS_TURNS_ENABLED=1
+export PORQUE_TURNS_ENABLED=1
 
 cargo run --example full_stack_demo
 ```
 
 ## Embed in another Rust project
 
-Depend on the `jarvis` crate (path or published). Memory-only:
+Depend on the `porque` crate (path or published). Memory-only:
 
 ```toml
-jarvis = { path = "../j.a.r.v.i.s", default-features = false, features = ["qdrant"] }
+porque = { path = "../porque", default-features = false, features = ["qdrant"] }
 ```
 
 Full turn engine + HTTP router:
 
 ```toml
-jarvis = { path = "../j.a.r.v.i.s" }
+porque = { path = "../porque" }
 ```
 
 ```rust
 use std::sync::Arc;
-use jarvis::app::AppState;
-use jarvis::config::JarvisConfig;
-use jarvis::transport::http;
+use porque::app::AppState;
+use porque::config::PorqueConfig;
+use porque::transport::http;
 
-let config = JarvisConfig::from_env()?;
+let config = PorqueConfig::from_env()?;
 let state = Arc::new(AppState::build(config).await?);
 let router = http::router(state);
 // mount `router` in your axum app
@@ -130,7 +130,7 @@ let response = state.turn_engine.process_turn(session_id, request).await?;
 | Feature | Default | Purpose |
 | --- | --- | --- |
 | `qdrant` | yes | Qdrant vector index |
-| `server` | yes | axum, superglue, `jarvisd` binary, turn harness |
+| `server` | yes | axum, superglue, `porqued` binary, turn harness |
 | `clickhouse` | no | Drain training outbox to ClickHouse |
 | `scenario-harness` | no | Scripted multi-turn memory demo |
 
@@ -144,18 +144,18 @@ cargo test --no-default-features --features qdrant
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `JARVIS_DATABASE_URL` / `DATABASE_URL` | yes | Postgres (Jarvis schema) |
+| `PORQUE_DATABASE_URL` / `DATABASE_URL` | yes | Postgres (Porque schema) |
 | `OPENAI_API_KEY` | for turns | superglue completions |
-| `JARVIS_TURNS_ENABLED` | no (default `1`) | Disable LLM turns when `0` |
-| `JARVIS_BIND_ADDR` | no | Default `127.0.0.1:8080` |
+| `PORQUE_TURNS_ENABLED` | no (default `1`) | Disable LLM turns when `0` |
+| `PORQUE_BIND_ADDR` | no | Default `127.0.0.1:8080` |
 | `REDIS_URL` | no | Hot hints + warm cache |
 | `QDRANT_URL` | no | Semantic index |
-| `JARVIS_CONSOLIDATION_ENABLED` | no | Background nightly/weekly jobs |
-| `JARVIS_ADMIN_ENABLED` | no | `/v1/admin/*` routes |
+| `PORQUE_CONSOLIDATION_ENABLED` | no | Background nightly/weekly jobs |
+| `PORQUE_ADMIN_ENABLED` | no | `/v1/admin/*` routes |
 | `CLICKHOUSE_URL` | no | Training log sink (with `clickhouse` feature) |
-| `JARVIS_GRAPHITI_URL` | no | Graphiti sidecar base URL (e.g. `http://127.0.0.1:8000`) |
-| `JARVIS_GRAPHITI_MAX_FACTS` | no | Max graph facts in prompt (default `10`) |
-| `JARVIS_GRAPHITI_INGEST_ENABLED` | no | Post-turn Graphiti ingest (default on when URL set) |
+| `PORQUE_GRAPHITI_URL` | no | Graphiti sidecar base URL (e.g. `http://127.0.0.1:8000`) |
+| `PORQUE_GRAPHITI_MAX_FACTS` | no | Max graph facts in prompt (default `10`) |
+| `PORQUE_GRAPHITI_INGEST_ENABLED` | no | Post-turn Graphiti ingest (default on when URL set) |
 
 ## Examples
 
@@ -173,10 +173,6 @@ cargo test --no-default-features --features qdrant
 | Prompt assembly (no LLM) | `cargo run --example prompt_assembly_demo` | nothing |
 | Scripted scenario harness | `cargo run --example agent_scenario_demo --features scenario-harness` | Postgres |
 
-## Optional Loom integration
-
-Loom can still call into the memory library (`jarvis_retrieve`, prefetch). That path is optional — Jarvis does not require Loom. See [docs/loom-integration.md](docs/loom-integration.md).
-
 ## Tests
 
 ```bash
@@ -188,7 +184,7 @@ cargo test --no-default-features --features qdrant
 Postgres integration (writes to your DB):
 
 ```bash
-export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/jarvis
+export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/porque
 cargo test --test integration_memory -- --ignored --nocapture
 ```
 

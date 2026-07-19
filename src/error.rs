@@ -1,7 +1,7 @@
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub enum JarvisMemoryError {
+pub enum PorqueMemoryError {
     #[error("database: {0}")]
     Database(#[from] sqlx::Error),
 
@@ -38,9 +38,9 @@ pub enum JarvisMemoryError {
 
 #[cfg(feature = "server")]
 #[derive(Debug, Error)]
-pub enum JarvisError {
+pub enum PorqueError {
     #[error(transparent)]
-    Memory(#[from] JarvisMemoryError),
+    Memory(#[from] PorqueMemoryError),
 
     #[error("config: {0}")]
     Config(#[from] crate::config::ConfigError),
@@ -48,10 +48,10 @@ pub enum JarvisError {
     #[error("llm: {0}")]
     Llm(String),
 
-    #[error("turns disabled; set JARVIS_TURNS_ENABLED=1 and OPENAI_API_KEY")]
+    #[error("turns disabled; set PORQUE_TURNS_ENABLED=1 and OPENAI_API_KEY")]
     TurnsDisabled,
 
-    #[error("admin endpoints disabled; set JARVIS_ADMIN_ENABLED=1")]
+    #[error("admin endpoints disabled; set PORQUE_ADMIN_ENABLED=1")]
     AdminDisabled,
 
     #[error("graphiti: {0}")]

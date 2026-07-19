@@ -6,34 +6,53 @@ use chrono::Utc;
 use superglue::openai::ChatMessage;
 use uuid::Uuid;
 
-use crate::config::JarvisConfig;
+use crate::config::PorqueConfig;
 use crate::consolidation::restructuring::active_restructuring_domains;
-use crate::embedder::JarvisEmbedder;
+use crate::embedder::PorqueEmbedder;
 use crate::graphiti::{
     format_graph_context_markdown, messages_for_turn, spawn_ingest, GraphContextSource,
 };
 use crate::llm::LlmClient;
-use crate::memory::{MemoryRetriever, MemoryType, RetrievalQuery, RetrieveOpts};
-use crate::personality::{assemble, detect_mode, restructuring_supplement_md, PromptHarnessInput};
+use crate::memory::{MemoryRetriever, MemoryType, RetrievalOutput, RetrievalQuery, RetrieveOpts};
+use crate::personality::{
+    assemble, assemble_dynamic, detect_mode, restructuring_supplement_md, PromptHarnessInput,
+};
 use crate::storage::{
-    HotContextCache, InsertTurn, JarvisMemoryStore, MemoryVectorIndex, PostgresMemoryStore,
+    HotContextCache, InsertTurn, PorqueMemoryStore, MemoryVectorIndex, PostgresMemoryStore,
     TurnStore, UpsertMemory, WarmPathBlobCache,
 };
 use crate::training::outbox::enqueue_training_row;
-use crate::JarvisError;
+use crate::PorqueError;
 
-use super::types::{CreateTurnRequest, SessionRecord, TurnRecord, TurnResponse};
+use super::types::{
+    ConversationMode, CreateTurnRequest, SessionRecord, TurnRecord, TurnResponse,
+};
 
 const RECENT_TURN_LIMIT: i64 = 6;
 
+/// Retrieval + prompt context prepared for an external agent loop (e.g. Harn).
+#[derive(Debug, Clone)]
+pub struct TurnContextPacket {
+    pub mode: ConversationMode,
+    pub mode_confidence: f64,
+    pub mode_features: Vec<String>,
+    pub retrieval: RetrievalOutput,
+    pub retrieval_query_id: Uuid,
+    pub dynamic_prompt_md: String,
+    pub dynamic_prompt_hash: String,
+    pub restructuring_domains: Vec<String>,
+    pub graph_fact_ids: Vec<String>,
+    pub graphiti_degraded: Option<String>,
+}
+
 pub struct TurnEngine {
-    config: JarvisConfig,
+    config: PorqueConfig,
     turn_store: Arc<dyn TurnStore>,
     memory_store: Arc<PostgresMemoryStore>,
     vector_index: Arc<dyn MemoryVectorIndex>,
     hot_cache: Arc<dyn HotContextCache>,
     warm_cache: Option<Arc<dyn WarmPathBlobCache>>,
-    embedder: Arc<dyn JarvisEmbedder>,
+    embedder: Arc<dyn PorqueEmbedder>,
     llm: Option<LlmClient>,
     graph_context: Arc<dyn GraphContextSource>,
 }
@@ -41,13 +60,13 @@ pub struct TurnEngine {
 impl TurnEngine {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        config: JarvisConfig,
+        config: PorqueConfig,
         turn_store: Arc<dyn TurnStore>,
         memory_store: Arc<PostgresMemoryStore>,
         vector_index: Arc<dyn MemoryVectorIndex>,
         hot_cache: Arc<dyn HotContextCache>,
         warm_cache: Option<Arc<dyn WarmPathBlobCache>>,
-        embedder: Arc<dyn JarvisEmbedder>,
+        embedder: Arc<dyn PorqueEmbedder>,
         llm: Option<LlmClient>,
         graph_context: Arc<dyn GraphContextSource>,
     ) -> Self {
@@ -67,11 +86,36 @@ impl TurnEngine {
     pub async fn create_session(
         &self,
         metadata: serde_json::Value,
-    ) -> Result<SessionRecord, JarvisError> {
+    ) -> Result<SessionRecord, PorqueError> {
         Ok(self.turn_store.create_session(None, metadata).await?)
     }
 
-    pub async fn list_turns(&self, session_id: Uuid) -> Result<Vec<TurnRecord>, JarvisError> {
+    /// Create a session with a fixed id when missing (idempotent for reconnects).
+    pub async fn ensure_session(
+        &self,
+        session_id: Uuid,
+        metadata: serde_json::Value,
+    ) -> Result<SessionRecord, PorqueError> {
+        match self.turn_store.get_session(session_id).await {
+            Ok(session) => Ok(session),
+            Err(_) => Ok(self
+                .turn_store
+                .create_session(Some(session_id), metadata)
+                .await?),
+        }
+    }
+
+    #[must_use]
+    pub fn memory_store(&self) -> &PostgresMemoryStore {
+        &self.memory_store
+    }
+
+    #[must_use]
+    pub fn vector_index(&self) -> &dyn MemoryVectorIndex {
+        self.vector_index.as_ref()
+    }
+
+    pub async fn list_turns(&self, session_id: Uuid) -> Result<Vec<TurnRecord>, PorqueError> {
         self.turn_store.get_session(session_id).await?;
         let mut turns = self
             .turn_store
@@ -81,15 +125,228 @@ impl TurnEngine {
         Ok(turns)
     }
 
+    /// Prepare retrieval context and dynamic prompt markdown for an external agent loop.
+    pub async fn prepare_turn_context(
+        &self,
+        session_id: Uuid,
+        input: &str,
+        modality: &str,
+        explicit_instruction: Option<&str>,
+        active_goal_ids: &[Uuid],
+        active_projects: &[String],
+    ) -> Result<TurnContextPacket, PorqueError> {
+        self.turn_store.get_session(session_id).await?;
+
+        let mode_result = detect_mode(input, modality);
+        let retrieval_query_id = Uuid::new_v4();
+        let query_vector = self.embedder.embed(input).await?;
+        let query = RetrievalQuery {
+            query_vector,
+            embedding_source_text: input.to_string(),
+            temporal_anchor: Utc::now(),
+            mode: Some(mode_result.mode.as_str().to_string()),
+            topic_domain: None,
+            active_projects: active_projects.to_vec(),
+            active_goal_ids: active_goal_ids.to_vec(),
+            explicit_instruction: explicit_instruction.map(str::to_string),
+            pattern_conflict_delta_threshold: 0.08,
+        };
+
+        let retriever = self.build_retriever();
+        let recent = self.fetch_recent_turns(session_id).await?;
+        let retrieve_opts = self.retrieve_opts_for_session(session_id, input);
+
+        let graph_messages = messages_for_turn(&recent, input);
+        let group_id = session_id.to_string();
+        let max_facts = self.config.graphiti_max_facts;
+        let graph_client = self.graph_context.clone();
+
+        let retrieve_fut =
+            retriever.retrieve(&query, retrieval_query_id, Some(session_id), retrieve_opts);
+        let graph_fut = graph_client.fetch_context(&group_id, &graph_messages, max_facts);
+
+        let (retrieve_result, graph_snapshot) = tokio::join!(retrieve_fut, graph_fut);
+        let (retrieval, _logs) = retrieve_result?;
+        let graph_context_md = format_graph_context_markdown(&graph_snapshot);
+        let graph_fact_ids: Vec<String> = graph_snapshot
+            .facts
+            .iter()
+            .map(|f| f.uuid.clone())
+            .collect();
+        let graphiti_degraded = match &graph_snapshot.degraded {
+            crate::graphiti::GraphContextDegraded::None => None,
+            crate::graphiti::GraphContextDegraded::Error { detail } => Some(detail.clone()),
+        };
+
+        let restructuring_domains =
+            active_restructuring_domains(self.memory_store.pool()).await?;
+        let restructuring_md = restructuring_supplement_md(&retrieval, &restructuring_domains);
+
+        let assembled = assemble_dynamic(PromptHarnessInput {
+            mode: mode_result.mode,
+            retrieval: &retrieval,
+            recent_turns: &recent,
+            user_input: input,
+            explicit_instruction,
+            graph_context_md: Some(graph_context_md.as_str()).filter(|s| !s.is_empty()),
+            restructuring_md: restructuring_md.as_deref(),
+        });
+
+        Ok(TurnContextPacket {
+            mode: mode_result.mode,
+            mode_confidence: mode_result.confidence,
+            mode_features: mode_result.features,
+            retrieval,
+            retrieval_query_id,
+            dynamic_prompt_md: assembled.system_prompt,
+            dynamic_prompt_hash: assembled.system_prompt_hash,
+            restructuring_domains,
+            graph_fact_ids,
+            graphiti_degraded,
+        })
+    }
+
+    /// Persist a turn completed by an external agent loop (no LLM call inside Porque).
+    pub async fn persist_external_turn(
+        &self,
+        session_id: Uuid,
+        input: &str,
+        response: &str,
+        modality: &str,
+        ctx: &TurnContextPacket,
+    ) -> Result<TurnRecord, PorqueError> {
+        self.turn_store.get_session(session_id).await?;
+
+        let profile_version = ctx.retrieval.profile_snapshot.as_ref().map(|p| p.version);
+        let restructuring_state = serde_json::json!({
+            "domains": ctx.restructuring_domains,
+            "mode_features": ctx.mode_features,
+        });
+        let graphiti_ingest =
+            if self.config.graphiti_url.is_some() && self.config.graphiti_ingest_enabled {
+                "queued"
+            } else if self.config.graphiti_url.is_some() {
+                "skipped"
+            } else {
+                "disabled"
+            };
+        let context_snapshot = serde_json::json!({
+            "retrieval_item_ids": ctx.retrieval.items.iter().map(|i| i.memory.id).collect::<Vec<_>>(),
+            "goal_ids": ctx.retrieval.active_goals.iter().map(|g| g.id).collect::<Vec<_>>(),
+            "graph_fact_ids": ctx.graph_fact_ids,
+            "graphiti_ingest": graphiti_ingest,
+            "graphiti_degraded": ctx.graphiti_degraded,
+            "external_agent": "harn",
+        });
+
+        let turn_number = self.turn_store.next_turn_number(session_id).await?;
+        let turn = self
+            .turn_store
+            .insert_turn(InsertTurn {
+                id: None,
+                session_id,
+                turn_number,
+                input: input.to_string(),
+                modality: modality.to_string(),
+                mode: ctx.mode.as_str().to_string(),
+                mode_confidence: ctx.mode_confidence,
+                system_prompt_hash: ctx.dynamic_prompt_hash.clone(),
+                retrieval_query_id: ctx.retrieval_query_id,
+                restructuring_state: restructuring_state.clone(),
+                profile_version,
+                context_snapshot: context_snapshot.clone(),
+            })
+            .await?;
+
+        self.turn_store
+            .update_turn_response(turn.id, response)
+            .await?;
+
+        self.write_interaction_memory(&turn, response).await?;
+
+        if self.config.graphiti_url.is_some() && self.config.graphiti_ingest_enabled {
+            spawn_ingest(
+                self.graph_context.clone(),
+                session_id.to_string(),
+                turn.id,
+                input.to_string(),
+                response.to_string(),
+                turn.created_at,
+            );
+        }
+
+        let _ = enqueue_training_row(
+            self.memory_store.pool(),
+            turn.id,
+            serde_json::json!({
+                "input": input,
+                "mode": ctx.mode.as_str(),
+                "profile_version": profile_version,
+                "response": response,
+                "retrieval_query_id": ctx.retrieval_query_id,
+                "system_prompt_hash": ctx.dynamic_prompt_hash,
+                "external_agent": "harn",
+            }),
+        )
+        .await;
+
+        Ok(turn)
+    }
+
+    fn build_retriever(&self) -> MemoryRetriever {
+        if let Some(warm) = &self.warm_cache {
+            MemoryRetriever::with_warm(
+                self.memory_store.clone(),
+                self.vector_index.clone(),
+                self.hot_cache.clone(),
+                warm.clone(),
+            )
+        } else {
+            MemoryRetriever::new(
+                self.memory_store.clone(),
+                self.vector_index.clone(),
+                self.hot_cache.clone(),
+            )
+        }
+    }
+
+    async fn fetch_recent_turns(&self, session_id: Uuid) -> Result<Vec<TurnRecord>, PorqueError> {
+        let mut recent = self
+            .turn_store
+            .list_recent_turns(session_id, RECENT_TURN_LIMIT)
+            .await?;
+        recent.reverse();
+        Ok(recent)
+    }
+
+    fn retrieve_opts_for_session(&self, session_id: Uuid, input: &str) -> RetrieveOpts {
+        let session_key = session_id.to_string();
+        RetrieveOpts {
+            redis_hint_key: Some(format!("porque:session:{session_key}:hint")),
+            profile_cache_key: self
+                .warm_cache
+                .as_ref()
+                .map(|_| format!("porque:session:{session_key}:profile")),
+            goals_cache_key: self
+                .warm_cache
+                .as_ref()
+                .map(|_| format!("porque:session:{session_key}:goals")),
+            lexical_fallback_snippet: Some(input.to_string()),
+            include_non_stable_memories: true,
+            redis_hints_degraded_ok: true,
+            ..RetrieveOpts::default()
+        }
+    }
+
     pub async fn process_turn(
         &self,
         session_id: Uuid,
         req: CreateTurnRequest,
-    ) -> Result<TurnResponse, JarvisError> {
+    ) -> Result<TurnResponse, PorqueError> {
         if !self.config.turns_enabled {
-            return Err(JarvisError::TurnsDisabled);
+            return Err(PorqueError::TurnsDisabled);
         }
-        let llm = self.llm.as_ref().ok_or(JarvisError::TurnsDisabled)?;
+        let llm = self.llm.as_ref().ok_or(PorqueError::TurnsDisabled)?;
 
         self.turn_store.get_session(session_id).await?;
 
@@ -111,15 +368,15 @@ impl TurnEngine {
 
         let session_key = session_id.to_string();
         let retrieve_opts = RetrieveOpts {
-            redis_hint_key: Some(format!("jarvis:session:{session_key}:hint")),
+            redis_hint_key: Some(format!("porque:session:{session_key}:hint")),
             profile_cache_key: self
                 .warm_cache
                 .as_ref()
-                .map(|_| format!("jarvis:session:{session_key}:profile")),
+                .map(|_| format!("porque:session:{session_key}:profile")),
             goals_cache_key: self
                 .warm_cache
                 .as_ref()
-                .map(|_| format!("jarvis:session:{session_key}:goals")),
+                .map(|_| format!("porque:session:{session_key}:goals")),
             include_non_stable_memories: true,
             redis_hints_degraded_ok: true,
             ..RetrieveOpts::default()
@@ -284,13 +541,13 @@ impl TurnEngine {
         &self,
         turn: &TurnRecord,
         response: &str,
-    ) -> Result<(), JarvisError> {
+    ) -> Result<(), PorqueError> {
         let summary = format!(
             "Turn {}: user asked {:?}; assistant replied (truncated).",
             turn.turn_number,
             turn.input.chars().take(80).collect::<String>()
         );
-        JarvisMemoryStore::upsert_memory(
+        PorqueMemoryStore::upsert_memory(
             self.memory_store.as_ref(),
             UpsertMemory {
                 id: None,

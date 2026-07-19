@@ -1,19 +1,19 @@
 //! In-process turn harness via [`AppState`] — no HTTP server.
 //!
 //! ```text
-//! export JARVIS_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/jarvis
+//! export PORQUE_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/porque
 //! export OPENAI_API_KEY=sk-...
-//! export JARVIS_TURNS_ENABLED=1
+//! export PORQUE_TURNS_ENABLED=1
 //! cargo run --example turn_harness_demo
 //! ```
 
-use jarvis::config::JarvisConfig;
-use jarvis::turn::types::{CreateTurnRequest, SubmitFeedbackRequest};
-use jarvis::AppState;
+use porque::config::PorqueConfig;
+use porque::turn::types::{CreateTurnRequest, SubmitFeedbackRequest};
+use porque::AppState;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = JarvisConfig::from_env()?;
+    let config = PorqueConfig::from_env()?;
     let state = AppState::build(config).await?;
 
     let session = state
@@ -27,7 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .process_turn(
             session.id,
             CreateTurnRequest {
-                input: "What is Jarvis in one sentence?".into(),
+                input: "What is Porque in one sentence?".into(),
                 modality: "text".into(),
                 explicit_instruction: None,
                 active_goal_ids: vec![],

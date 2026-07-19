@@ -24,7 +24,7 @@ pub struct RetrievalMarkdownConfig {
 impl Default for RetrievalMarkdownConfig {
     fn default() -> Self {
         Self {
-            section_heading: "### Jarvis memory (retrieved)",
+            section_heading: "### Porque memory (retrieved)",
             memory_line_char_cap: 220,
             include_goals: true,
             include_profile: true,
@@ -248,7 +248,7 @@ mod tests {
             degraded: RetrievalDegraded::None,
         };
         let md = format_retrieval_output_markdown(&out, &RetrievalMarkdownConfig::default());
-        assert!(md.contains("### Jarvis memory"));
+        assert!(md.contains("### Porque memory"));
         assert!(md.contains("**Retrieval degraded:**"));
         assert!(md.contains("### Active goals"));
         assert!(md.contains("Ship memory"));

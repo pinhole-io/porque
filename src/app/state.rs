@@ -5,9 +5,9 @@ use std::sync::Arc;
 use sqlx::postgres::PgPoolOptions;
 
 use crate::artifacts::ArtifactStore;
-use crate::config::JarvisConfig;
+use crate::config::PorqueConfig;
 use crate::consolidation::spawn_scheduler;
-use crate::embedder::{build_embedder, JarvisEmbedder};
+use crate::embedder::{build_embedder, PorqueEmbedder};
 use crate::graphiti::{build_graph_context, GraphContextSource};
 use crate::llm::LlmClient;
 use crate::storage::{
@@ -15,15 +15,15 @@ use crate::storage::{
     PostgresTurnStore, TurnStore,
 };
 use crate::turn::{FeedbackHandler, TurnEngine};
-use crate::JarvisError;
-use crate::JarvisMemoryError;
+use crate::PorqueError;
+use crate::PorqueMemoryError;
 
 #[cfg(feature = "qdrant")]
 use crate::storage::QdrantMemoryIndex;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub config: JarvisConfig,
+    pub config: PorqueConfig,
     pub pool: sqlx::PgPool,
     pub memory_store: Arc<PostgresMemoryStore>,
     pub turn_store: Arc<dyn TurnStore>,
@@ -34,16 +34,16 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub async fn build(config: JarvisConfig) -> Result<Self, JarvisError> {
+    pub async fn build(config: PorqueConfig) -> Result<Self, PorqueError> {
         let pool = PgPoolOptions::new()
             .max_connections(10)
             .connect(&config.database_url)
             .await
-            .map_err(|e| JarvisError::Memory(JarvisMemoryError::Database(e)))?;
+            .map_err(|e| PorqueError::Memory(PorqueMemoryError::Database(e)))?;
 
         crate::run_migrations(&pool)
             .await
-            .map_err(|e| JarvisError::Memory(JarvisMemoryError::Migrate(e)))?;
+            .map_err(|e| PorqueError::Memory(PorqueMemoryError::Migrate(e)))?;
 
         let memory_store = Arc::new(PostgresMemoryStore::new(pool.clone()));
         let turn_store: Arc<dyn TurnStore> = Arc::new(PostgresTurnStore::new(pool.clone()));
@@ -52,7 +52,7 @@ impl AppState {
         let vector_index: Arc<dyn MemoryVectorIndex> = build_vector_index(&config).await?;
         let (hot_cache, warm_cache) = build_caches(&config).await?;
 
-        let embedder: Arc<dyn JarvisEmbedder> = build_embedder(
+        let embedder: Arc<dyn PorqueEmbedder> = build_embedder(
             &config.embedder_kind,
             config.qdrant_dims,
             &config.openai_base_url,
@@ -86,7 +86,7 @@ impl AppState {
         ));
 
         if config.consolidation_enabled {
-            spawn_scheduler(PostgresMemoryStore::new(pool.clone()), pool.clone());
+            let _ = spawn_scheduler(PostgresMemoryStore::new(pool.clone()), pool.clone());
         }
 
         Ok(Self {
@@ -101,17 +101,17 @@ impl AppState {
         })
     }
 
-    pub async fn readiness_check(&self) -> Result<(), JarvisError> {
+    pub async fn readiness_check(&self) -> Result<(), PorqueError> {
         sqlx::query("SELECT 1")
             .execute(&self.pool)
             .await
-            .map_err(|e| JarvisError::Memory(JarvisMemoryError::Database(e)))?;
+            .map_err(|e| PorqueError::Memory(PorqueMemoryError::Database(e)))?;
 
         if self.config.graphiti_url.is_some() {
             self.graph_context
                 .healthcheck()
                 .await
-                .map_err(JarvisError::GraphContext)?;
+                .map_err(PorqueError::GraphContext)?;
         }
 
         Ok(())
@@ -119,8 +119,8 @@ impl AppState {
 }
 
 async fn build_vector_index(
-    config: &JarvisConfig,
-) -> Result<Arc<dyn MemoryVectorIndex>, JarvisError> {
+    config: &PorqueConfig,
+) -> Result<Arc<dyn MemoryVectorIndex>, PorqueError> {
     #[cfg(feature = "qdrant")]
     if let Some(url) = &config.qdrant_url {
         let api_key = std::env::var("QDRANT_API_KEY").ok();
@@ -131,7 +131,7 @@ async fn build_vector_index(
             config.qdrant_dims,
         )
         .await
-        .map_err(JarvisError::Memory)?;
+        .map_err(PorqueError::Memory)?;
         return Ok(Arc::new(idx));
     }
     let _ = config;
@@ -139,21 +139,21 @@ async fn build_vector_index(
 }
 
 async fn build_caches(
-    config: &JarvisConfig,
+    config: &PorqueConfig,
 ) -> Result<
     (
         Arc<dyn crate::storage::HotContextCache>,
         Option<Arc<dyn crate::storage::WarmPathBlobCache>>,
     ),
-    JarvisError,
+    PorqueError,
 > {
     if let Some(url) = &config.redis_url {
         let hot = RedisHotCache::connect(url)
             .await
-            .map_err(JarvisError::Memory)?;
+            .map_err(PorqueError::Memory)?;
         let warm = RedisWarmBlobCache::connect(url)
             .await
-            .map_err(JarvisError::Memory)?;
+            .map_err(PorqueError::Memory)?;
         Ok((Arc::new(hot), Some(Arc::new(warm))))
     } else {
         Ok((

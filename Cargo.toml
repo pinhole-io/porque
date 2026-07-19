@@ -1,8 +1,8 @@
 [package]
-name = "jarvis"
+name = "porque"
 version = "0.1.0"
 edition = "2021"
-description = "Jarvis personal intelligence: memory, turns, retrieval, consolidation"
+description = "Porque personal intelligence: memory, turns, retrieval, consolidation"
 license = "MIT"
 rust-version = "1.75.0"
 
@@ -18,12 +18,12 @@ server = [
     "dep:tracing-subscriber",
 ]
 clickhouse = ["dep:clickhouse"]
-# Scripted multi-turn scenario (shared with loom's `loki_jarvis_memory_turn` example).
+# Scripted multi-turn scenario demos (`agent_scenario_demo`).
 scenario-harness = []
 
 [[bin]]
-name = "jarvisd"
-path = "src/bin/jarvisd.rs"
+name = "porqued"
+path = "src/bin/porqued.rs"
 required-features = ["server"]
 
 [[example]]
@@ -109,5 +109,5 @@ uuid = { version = "1", features = ["serde", "v4"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [lib]
-name = "jarvis"
+name = "porque"
 path = "src/lib.rs"

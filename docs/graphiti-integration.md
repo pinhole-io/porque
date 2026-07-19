@@ -1,12 +1,12 @@
 # Graphiti integration
 
-Jarvis can use [Graphiti](https://github.com/getzep/graphiti) as an optional **sidecar** for
+Porque can use [Graphiti](https://github.com/getzep/graphiti) as an optional **sidecar** for
 entity-relationship context. Postgres remains the source of truth for profile, goals, patterns,
 turns, and restructuring policy.
 
 ## Responsibility split
 
-| Concern | Jarvis (Postgres/Qdrant) | Graphiti (Neo4j) |
+| Concern | Porque (Postgres/Qdrant) | Graphiti (Neo4j) |
 | --- | --- | --- |
 | User profile & patterns | yes | no |
 | Goals & restructuring | yes | no |
@@ -16,7 +16,7 @@ turns, and restructuring policy.
 
 ## Local infrastructure
 
-From `projects/j.a.r.v.i.s/`:
+From `projects/porque/`:
 
 ```bash
 export OPENAI_API_KEY=sk-...   # required for Graphiti episode extraction
@@ -35,18 +35,18 @@ curl -s http://127.0.0.1:8000/healthcheck
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `JARVIS_GRAPHITI_URL` | unset | When set, enables HTTP client (e.g. `http://127.0.0.1:8000`) |
-| `JARVIS_GRAPHITI_MAX_FACTS` | `10` | Max facts injected into the turn prompt |
-| `JARVIS_GRAPHITI_INGEST_ENABLED` | `true` when URL set | Post-turn episode ingest |
-| `JARVIS_GRAPHITI_TIMEOUT_MS` | `5000` | Read / healthcheck timeout |
-| `JARVIS_GRAPHITI_INGEST_TIMEOUT_MS` | `15000` | Ingest HTTP timeout |
+| `PORQUE_GRAPHITI_URL` | unset | When set, enables HTTP client (e.g. `http://127.0.0.1:8000`) |
+| `PORQUE_GRAPHITI_MAX_FACTS` | `10` | Max facts injected into the turn prompt |
+| `PORQUE_GRAPHITI_INGEST_ENABLED` | `true` when URL set | Post-turn episode ingest |
+| `PORQUE_GRAPHITI_TIMEOUT_MS` | `5000` | Read / healthcheck timeout |
+| `PORQUE_GRAPHITI_INGEST_TIMEOUT_MS` | `15000` | Ingest HTTP timeout |
 
-Unset `JARVIS_GRAPHITI_URL` for zero behavior change (noop client).
+Unset `PORQUE_GRAPHITI_URL` for zero behavior change (noop client).
 
 ## Turn flow
 
-1. **Read (parallel with Jarvis retrieval):** `POST /get-memory` with `group_id = session_id`.
-2. **Prompt:** facts rendered under `### Graph context` after Jarvis memory, before restructuring.
+1. **Read (parallel with Porque retrieval):** `POST /get-memory` with `group_id = session_id`.
+2. **Prompt:** facts rendered under `### Graph context` after Porque memory, before restructuring.
 3. **Write (async):** after turn persistence, `POST /messages` with idempotent UUIDs
    `{turn_id}-user` and `{turn_id}-assistant`.
 
@@ -55,12 +55,12 @@ Graphiti failures degrade gracefully — turns still complete; `context_snapshot
 
 ## Readiness
 
-When `JARVIS_GRAPHITI_URL` is set, `GET /ready` also checks Graphiti `/healthcheck`.
+When `PORQUE_GRAPHITI_URL` is set, `GET /ready` also checks Graphiti `/healthcheck`.
 If Graphiti is configured but unhealthy, readiness returns `503`.
 
 ## Manual API examples
 
-Search (same shape Jarvis uses internally):
+Search (same shape Porque uses internally):
 
 ```bash
 curl -s -X POST http://127.0.0.1:8000/get-memory \
@@ -106,6 +106,6 @@ curl -s -X POST http://127.0.0.1:8000/messages \
 cargo test
 
 # Integration (requires make infra-up)
-export JARVIS_GRAPHITI_URL=http://127.0.0.1:8000
+export PORQUE_GRAPHITI_URL=http://127.0.0.1:8000
 cargo test --test graphiti_integration -- --ignored --nocapture
 ```

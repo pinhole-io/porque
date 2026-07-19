@@ -7,8 +7,8 @@ use superglue::http::{ClientConfig, HttpClient};
 use superglue::openai::ChatMessage;
 use superglue::tools::ToolRegistry;
 
-use crate::config::JarvisConfig;
-use crate::JarvisError;
+use crate::config::PorqueConfig;
+use crate::PorqueError;
 
 pub struct LlmClient {
     http: HttpClient,
@@ -19,13 +19,13 @@ pub struct LlmClient {
 }
 
 impl LlmClient {
-    pub fn from_config(config: &JarvisConfig) -> Result<Self, JarvisError> {
+    pub fn from_config(config: &PorqueConfig) -> Result<Self, PorqueError> {
         let api_key = config
             .openai_api_key
             .clone()
-            .ok_or(JarvisError::TurnsDisabled)?;
+            .ok_or(PorqueError::TurnsDisabled)?;
         let http = HttpClient::new(ClientConfig::default())
-            .map_err(|e| JarvisError::Llm(e.to_string()))?;
+            .map_err(|e| PorqueError::Llm(e.to_string()))?;
 
         let options = ChatOptions::new(&config.openai_base_url, api_key, &config.openai_model);
 
@@ -43,7 +43,7 @@ impl LlmClient {
         system_prompt: &str,
         history: &[ChatMessage],
         user_input: &str,
-    ) -> Result<CompletionOutcome, JarvisError> {
+    ) -> Result<CompletionOutcome, PorqueError> {
         let mut messages = history.to_vec();
         messages.push(ChatMessage::text("user", user_input));
         let mut opts = self.options.clone();
@@ -57,6 +57,6 @@ impl LlmClient {
             &opts,
         )
         .await
-        .map_err(|e| JarvisError::Llm(e.to_string()))
+        .map_err(|e| PorqueError::Llm(e.to_string()))
     }
 }

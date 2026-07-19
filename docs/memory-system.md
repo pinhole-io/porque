@@ -1,6 +1,6 @@
 # Memory System
 
-Jarvis memory is user-owned state derived from interactions. It is not an
+Porque memory is user-owned state derived from interactions. It is not an
 independent world-learning system. Its purpose is to make future turns more
 useful by retrieving the right context, preserving useful artifacts, and
 updating the user profile.
@@ -10,7 +10,7 @@ incoherent; it is surfaced when the current context calls for it.
 
 ## Memory Types
 
-Jarvis stores three memory types with different retrieval and consolidation
+Porque stores three memory types with different retrieval and consolidation
 rules.
 
 ## Facts
@@ -39,9 +39,9 @@ sessions.
 
 Examples:
 
-- Discussed Jarvis memory architecture.
+- Discussed Porque memory architecture.
 - Decided against a graph database for Phase 1.
-- Corrected Jarvis on a preferred response style.
+- Corrected Porque on a preferred response style.
 
 Retrieval rule:
 
@@ -240,8 +240,8 @@ pathway:
 ## Open Decisions
 
 - First embedding provider and vector dimensions.
-- Whether raw Matrix or chat events are imported directly into Jarvis, or
-  whether Jarvis records only normalized transport events at first.
+- Whether raw Matrix or chat events are imported directly into Porque, or
+  whether Porque records only normalized transport events at first.
 - Whether consolidation jobs are implemented with Restate, cron, or an internal
   scheduler.
 - Whether profile changes require manual review during the early build.

@@ -14,10 +14,10 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::storage::traits::MemoryVectorIndex;
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
-fn qdrant_err(e: impl std::fmt::Display) -> JarvisMemoryError {
-    JarvisMemoryError::InvalidState(format!("qdrant: {e}"))
+fn qdrant_err(e: impl std::fmt::Display) -> PorqueMemoryError {
+    PorqueMemoryError::InvalidState(format!("qdrant: {e}"))
 }
 
 fn qdrant_create_conflict_message(msg: impl AsRef<str>) -> bool {
@@ -61,7 +61,7 @@ impl QdrantMemoryIndex {
     }
 
     /// Create the backing collection if missing. Treats "already exists" conflicts as success.
-    pub async fn ensure_collection(&self) -> Result<(), JarvisMemoryError> {
+    pub async fn ensure_collection(&self) -> Result<(), PorqueMemoryError> {
         self.ensure_collection_with_distance(Distance::Cosine).await
     }
 
@@ -69,9 +69,9 @@ impl QdrantMemoryIndex {
     pub async fn ensure_collection_with_distance(
         &self,
         distance: Distance,
-    ) -> Result<(), JarvisMemoryError> {
+    ) -> Result<(), PorqueMemoryError> {
         let dims_u64 = u64::try_from(self.dims).map_err(|_| {
-            JarvisMemoryError::InvalidState(format!("qdrant vector dims {} overflow", self.dims))
+            PorqueMemoryError::InvalidState(format!("qdrant vector dims {} overflow", self.dims))
         })?;
         let create = CreateCollectionBuilder::new(self.collection.as_str())
             .vectors_config(VectorParamsBuilder::new(dims_u64, distance));
@@ -93,7 +93,7 @@ impl QdrantMemoryIndex {
         api_key: Option<&str>,
         collection: impl Into<String>,
         dims: usize,
-    ) -> Result<Self, JarvisMemoryError> {
+    ) -> Result<Self, PorqueMemoryError> {
         let mut b = Qdrant::from_url(url);
         if let Some(k) = api_key {
             if !k.is_empty() {
@@ -111,9 +111,9 @@ impl MemoryVectorIndex for QdrantMemoryIndex {
         &self,
         vector: &[f32],
         limit: usize,
-    ) -> Result<Vec<Uuid>, JarvisMemoryError> {
+    ) -> Result<Vec<Uuid>, PorqueMemoryError> {
         if vector.len() != self.dims {
-            return Err(JarvisMemoryError::InvalidState(format!(
+            return Err(PorqueMemoryError::InvalidState(format!(
                 "query vector dims {} mismatch index dims {}",
                 vector.len(),
                 self.dims
@@ -144,9 +144,9 @@ impl MemoryVectorIndex for QdrantMemoryIndex {
         id: Uuid,
         vector: Vec<f32>,
         payload: Value,
-    ) -> Result<(), JarvisMemoryError> {
+    ) -> Result<(), PorqueMemoryError> {
         if vector.len() != self.dims {
-            return Err(JarvisMemoryError::InvalidState(format!(
+            return Err(PorqueMemoryError::InvalidState(format!(
                 "vector dims {} mismatch index dims {}",
                 vector.len(),
                 self.dims
@@ -161,7 +161,7 @@ impl MemoryVectorIndex for QdrantMemoryIndex {
         Ok(())
     }
 
-    async fn delete_memory_vector(&self, id: Uuid) -> Result<(), JarvisMemoryError> {
+    async fn delete_memory_vector(&self, id: Uuid) -> Result<(), PorqueMemoryError> {
         self.client
             .delete_points(
                 DeletePointsBuilder::new(&self.collection)

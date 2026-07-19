@@ -1,4 +1,4 @@
-# j.a.r.v.i.s — local dev (Postgres, Redis, Qdrant + jarvisd)
+# porque — local dev (Postgres, Redis, Qdrant + porqued)
 
 SHELL := /bin/bash
 
@@ -23,37 +23,37 @@ export
 endif
 
 # Defaults for local .docker stack (override via env or .env)
-export JARVIS_DATABASE_URL ?= postgres://postgres:postgres@127.0.0.1:5432/jarvis
+export PORQUE_DATABASE_URL ?= postgres://postgres:postgres@127.0.0.1:5432/porque
 export REDIS_URL ?= redis://127.0.0.1:6379/
 export QDRANT_URL ?= http://127.0.0.1:6334
-export QDRANT_COLLECTION ?= jarvis_mem
+export QDRANT_COLLECTION ?= porque_mem
 export QDRANT_DIMS ?= 1536
-export JARVIS_TURNS_ENABLED ?= 1
-export JARVIS_BIND_ADDR ?= 127.0.0.1:8080
-export JARVIS_GRAPHITI_URL ?= http://127.0.0.1:8000
+export PORQUE_TURNS_ENABLED ?= 1
+export PORQUE_BIND_ADDR ?= 127.0.0.1:8080
+export PORQUE_GRAPHITI_URL ?= http://127.0.0.1:8000
 
 .DEFAULT_GOAL := help
 
 ##@ General
 
 help: ## Display this help
-	@awk 'BEGIN {FS = ":.*##"; printf "\n${BLUE}j.a.r.v.i.s dev${NC}\n\n${BLUE}Usage:${NC}\n  make ${GREEN}<target>${NC}\n"} /^[a-zA-Z_0-9-]+:.*?##/ { printf "  ${GREEN}%-22s${NC} %s\n", $$1, $$2 } /^##@/ { printf "\n${YELLOW}%s${NC}\n", substr($$0, 5) } ' $(MAKEFILE_LIST)
+	@awk 'BEGIN {FS = ":.*##"; printf "\n${BLUE}porque dev${NC}\n\n${BLUE}Usage:${NC}\n  make ${GREEN}<target>${NC}\n"} /^[a-zA-Z_0-9-]+:.*?##/ { printf "  ${GREEN}%-22s${NC} %s\n", $$1, $$2 } /^##@/ { printf "\n${YELLOW}%s${NC}\n", substr($$0, 5) } ' $(MAKEFILE_LIST)
 
 ##@ Infrastructure
 
 infra-up: ## Start Postgres, Redis, Qdrant, Neo4j, and Graphiti (.docker/)
-	@echo "${BLUE}Starting Jarvis dev infrastructure...${NC}"
+	@echo "${BLUE}Starting Porque dev infrastructure...${NC}"
 	$(COMPOSE) up -d
 	@echo "${GREEN}✓ Infrastructure started${NC}"
 	@echo "${YELLOW}Services:${NC}"
-	@echo "  - PostgreSQL:  localhost:5432 (database: jarvis)"
+	@echo "  - PostgreSQL:  localhost:5432 (database: porque)"
 	@echo "  - Redis:       localhost:6379"
 	@echo "  - Qdrant:      gRPC localhost:6334, dashboard http://localhost:6333"
 	@echo "  - Neo4j:       browser http://localhost:7474 (bolt :7687)"
 	@echo "  - Graphiti:    http://localhost:8000 (needs OPENAI_API_KEY for ingest)"
 
 infra-down: ## Stop dev infrastructure
-	@echo "${BLUE}Stopping Jarvis dev infrastructure...${NC}"
+	@echo "${BLUE}Stopping Porque dev infrastructure...${NC}"
 	$(COMPOSE) down
 	@echo "${GREEN}✓ Infrastructure stopped${NC}"
 
@@ -64,7 +64,7 @@ infra-status: ## Show infrastructure container status
 	@$(COMPOSE) ps
 
 infra-reset: ## Stop infra and remove volumes (destructive)
-	@echo "${RED}Removing Jarvis dev volumes...${NC}"
+	@echo "${RED}Removing Porque dev volumes...${NC}"
 	$(COMPOSE) down -v
 	@echo "${GREEN}✓ Infrastructure reset${NC}"
 
@@ -91,28 +91,28 @@ wait-infra: infra-up ## Wait until Postgres, Redis, Qdrant, and Graphiti accept 
 
 ##@ Application
 
-build: ## Build jarvisd binary
-	cargo build --bin jarvisd
+build: ## Build porqued binary
+	cargo build --bin porqued
 
-server: ## Run jarvisd (infra must already be up; set OPENAI_API_KEY in .env)
+server: ## Run porqued (infra must already be up; set OPENAI_API_KEY in .env)
 	@$(MAKE) check-openai
-	@echo "${BLUE}Starting jarvisd on $(JARVIS_BIND_ADDR)...${NC}"
-	cargo run --bin jarvisd
+	@echo "${BLUE}Starting porqued on $(PORQUE_BIND_ADDR)...${NC}"
+	cargo run --bin porqued
 
-dev: wait-infra ## Start infra, wait for health, then run jarvisd
+dev: wait-infra ## Start infra, wait for health, then run porqued
 	@$(MAKE) check-openai
-	@echo "${BLUE}Starting jarvisd on $(JARVIS_BIND_ADDR)...${NC}"
-	cargo run --bin jarvisd
+	@echo "${BLUE}Starting porqued on $(PORQUE_BIND_ADDR)...${NC}"
+	cargo run --bin porqued
 
 demo: wait-infra ## Run full_stack_demo example (needs OPENAI_API_KEY)
 	@$(MAKE) check-openai
 	cargo run --example full_stack_demo
 
 check-openai:
-	@if [ "$(JARVIS_TURNS_ENABLED)" = "0" ]; then exit 0; fi; \
+	@if [ "$(PORQUE_TURNS_ENABLED)" = "0" ]; then exit 0; fi; \
 	if [ -z "$$OPENAI_API_KEY" ]; then \
-		echo "${RED}OPENAI_API_KEY is required for turns (default JARVIS_TURNS_ENABLED=1).${NC}"; \
-		echo "${YELLOW}Add it to .env or export it, or run with JARVIS_TURNS_ENABLED=0.${NC}"; \
+		echo "${RED}OPENAI_API_KEY is required for turns (default PORQUE_TURNS_ENABLED=1).${NC}"; \
+		echo "${YELLOW}Add it to .env or export it, or run with PORQUE_TURNS_ENABLED=0.${NC}"; \
 		exit 1; \
 	fi
 

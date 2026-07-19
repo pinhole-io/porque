@@ -1,20 +1,20 @@
 //! Run consolidation jobs manually (idempotent by time range).
 //!
 //! ```text
-//! export JARVIS_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/jarvis
+//! export PORQUE_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/porque
 //! cargo run --example consolidation_demo
 //! ```
 
-use jarvis::consolidation::{run_job, ConsolidationJob};
-use jarvis::run_migrations;
-use jarvis::storage::PostgresMemoryStore;
+use porque::consolidation::{run_job, ConsolidationJob};
+use porque::run_migrations;
+use porque::storage::PostgresMemoryStore;
 use sqlx::postgres::PgPoolOptions;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let url = std::env::var("JARVIS_DATABASE_URL")
+    let url = std::env::var("PORQUE_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .map_err(|_| "set JARVIS_DATABASE_URL or DATABASE_URL")?;
+        .map_err(|_| "set PORQUE_DATABASE_URL or DATABASE_URL")?;
 
     let pool = PgPoolOptions::new()
         .max_connections(5)

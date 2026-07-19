@@ -1,10 +1,10 @@
-//! Long-running **assistant / agent** exercise over the Jarvis memory layer — many scripted turns cover
+//! Long-running **assistant / agent** exercise over the Porque memory layer — many scripted turns cover
 //! retrieval, reinforcement pathways, lexical + vector fusion, Redis hints + warm caches, contradiction
 //! resolution, non-stable lifecycle states, temporal filters, profile/goal hydration, pattern conflict
 //! clustering, and bounded ranking.
 //!
 //! ```text
-//! export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/jarvis
+//! export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/porque
 //! cargo run --example agent_scenario_demo --features scenario-harness
 //! ```
 //!
@@ -17,15 +17,16 @@
 //! export AGENT_SCENARIO_PRINT_MARKDOWN=1 # after each retrieve, print full markdown bundle (`format_retrieval_output_markdown`: goals · profile · ranked · degraded)
 //! export REDIS_URL=redis://127.0.0.1/
 //! export QDRANT_URL=http://127.0.0.1:6334
-//! export QDRANT_COLLECTION=jarvis_mem_demo   # optional; omit for a fresh per-run collection
+//! export QDRANT_COLLECTION=porque_mem_demo   # optional; omit for a fresh per-run collection
 //! export QDRANT_DIMS=4
 //! ```
 //!
 //! Each run uses a lexical hook (`agent_ctx_<uuid>`); when `QDRANT_COLLECTION` is unset, Qdrant uses a
-//! dedicated **`jarvis_agent_demo_<hex>`** collection for that run only.
+//! dedicated **`porque_agent_demo_<hex>`** collection for that run only.
 //!
-//! The [`run`] entrypoint powers `cargo run --example agent_scenario_demo`; **loom** reuses this module
-//! (feature `scenario-harness`) then runs optional Loki/superglue finales keyed by [`ScenarioRunSummary::ctx_token`].
+//! The [`run`] entrypoint powers `cargo run --example agent_scenario_demo`
+//! (feature `scenario-harness`). Callers can reuse [`ScenarioRunSummary::ctx_token`]
+//! for a matching `MemoryRetriever` + superglue turn against the same seeded rows.
 
 use std::env;
 use std::sync::Arc;
@@ -42,7 +43,7 @@ use crate::memory::{
 };
 use crate::run_memory_migrations;
 use crate::storage::traits::{
-    ContradictionResolve, HotContextCache, JarvisMemoryStore, UpsertContradictionEntry, UpsertGoal,
+    ContradictionResolve, HotContextCache, PorqueMemoryStore, UpsertContradictionEntry, UpsertGoal,
     UpsertMemory, UpsertMemoryEdge, WarmPathBlobCache,
 };
 #[cfg(feature = "qdrant")]
@@ -52,7 +53,7 @@ use crate::storage::{
     LocalWarmBlobCache, MemoryVectorIndex, NoopVectorIndex, PostgresMemoryStore, RedisHotCache,
     RedisWarmBlobCache,
 };
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
 const TURNS_CLAMP_MIN: usize = 24;
 const TURNS_CAP_NORMAL: usize = 250;
@@ -60,14 +61,14 @@ const TURNS_CAP_PUSH_LIMITS: usize = 500;
 const TURNS_DEFAULT_NORMAL: usize = 40;
 const TURNS_DEFAULT_PUSH: usize = 200;
 
-/// Lexical hook and session correlation returned after [`run`] so callers (e.g. loom) can run a matching
+/// Lexical hook and session correlation returned after [`run`] so callers can run a matching
 /// `MemoryRetriever` + superglue turn against the same seeded rows.
 #[derive(Clone, Debug)]
 pub struct ScenarioRunSummary {
     pub ctx_token: String,
     pub session_id: Option<Uuid>,
     /// Passed to [`build_vector_index`]: when `QDRANT_COLLECTION` is unset, resolves to the same
-    /// ephemeral collection (`jarvis_agent_demo_{:x}(vector_run_scope)`) as this harness run.
+    /// ephemeral collection (`porque_agent_demo_{:x}(vector_run_scope)`) as this harness run.
     pub vector_run_scope: Uuid,
     /// Milestone **`goal_a`** id from Turn -1 [`seed_world`]; typical use: [`crate::memory::RetrievalQuery::active_goal_ids`].
     pub seeded_goal_a: Uuid,
@@ -172,7 +173,7 @@ impl Harness {
         retrieval_opts_defaults(&self.ctx_token)
     }
 
-    async fn set_redis_hints(&self, ids: &[Uuid], ttl: u64) -> Result<(), JarvisMemoryError> {
+    async fn set_redis_hints(&self, ids: &[Uuid], ttl: u64) -> Result<(), PorqueMemoryError> {
         if self.redis_url.is_some() {
             self.hints
                 .set_hint_ids(&self.redis_hint_key, ids, ttl)
@@ -213,7 +214,7 @@ impl Harness {
         use_redis_hints: bool,
         hint_ids: &[Uuid],
         verbose: bool,
-    ) -> Result<(RetrievalOutput, usize), JarvisMemoryError> {
+    ) -> Result<(RetrievalOutput, usize), PorqueMemoryError> {
         if use_redis_hints && self.redis_url.is_some() {
             self.set_redis_hints(hint_ids, opts.warm_cache_ttl_secs)
                 .await?;
@@ -236,7 +237,7 @@ impl Harness {
 
         if self.print_retrieval_markdown {
             let md_cfg = RetrievalMarkdownConfig {
-                section_heading: "### Jarvis memory (retrieved · scenario harness)",
+                section_heading: "### Porque memory (retrieved · scenario harness)",
                 ..RetrievalMarkdownConfig::default()
             };
             println!(
@@ -254,10 +255,10 @@ impl Harness {
     }
 }
 
-pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
+pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
     let cfg = RunConfig::from_env();
     let database_url = std::env::var("DATABASE_URL").map_err(|_| {
-        JarvisMemoryError::InvalidState(
+        PorqueMemoryError::InvalidState(
             "DATABASE_URL must be set (see examples/agent_scenario_demo.rs header)".into(),
         )
     })?;
@@ -342,10 +343,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             0 => {
                 // Baseline: execution + infra + both goals + Redis hints
                 let q = harness.mk_query(
-                    "execution mode jarvis Postgres Redis Qdrant wiring",
+                    "execution mode porque Postgres Redis Qdrant wiring",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a, ids.goal_b],
                     Some("stay concise bullets"),
                 );
@@ -363,10 +364,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             }
             1 => {
                 let q = harness.mk_query(
-                    "execution mode jarvis Postgres Redis Qdrant wiring",
+                    "execution mode porque Postgres Redis Qdrant wiring",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a, ids.goal_b],
                     Some("stay concise bullets"),
                 );
@@ -397,10 +398,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             2 => {
                 // Explicit Detailed: pattern-cluster conflict resolution path
                 let q = harness.mk_query(
-                    "jarvis infra design rationale deep dive thorough analysis",
+                    "porque infra design rationale deep dive thorough analysis",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     Some("give a long detailed explanation"),
                 );
@@ -418,10 +419,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             }
             3 => {
                 let q = harness.mk_query(
-                    "jarvis infra quick status",
+                    "porque infra quick status",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     Some("keep it concise and terse"),
                 );
@@ -443,7 +444,7 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
                     "oauth hardening SAML compliance security review",
                     Some("execution"),
                     Some("security"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     None,
                 );
@@ -462,10 +463,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             5 => {
                 // Goal slice: only goal B in the query envelope
                 let q = harness.mk_query(
-                    "milestone tracking production readiness jarvis",
+                    "milestone tracking production readiness porque",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_b],
                     Some("short update"),
                 );
@@ -516,7 +517,7 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
                     PathwayOutcome::RetrievedCorrected,
                     Some(InsertSuccessorHint {
                         content: format!(
-                            "Updated: timelines use Temporal clusters; Postgres remains authoritative for Jarvis rows. {ctx_token}",
+                            "Updated: timelines use Temporal clusters; Postgres remains authoritative for Porque rows. {ctx_token}",
                         ),
                         summary: Some("user correction mid-session".into()),
                     }),
@@ -530,10 +531,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             }
             9 => {
                 let q = harness.mk_query(
-                    "Temporal clusters jarvis Postgres memory correctness",
+                    "Temporal clusters porque Postgres memory correctness",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a, ids.goal_b],
                     Some("short answer"),
                 );
@@ -553,10 +554,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             }
             10 => {
                 let q = harness.mk_query(
-                    "Temporal clusters jarvis Postgres memory correctness",
+                    "Temporal clusters porque Postgres memory correctness",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     None,
                 );
@@ -576,10 +577,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             }
             11 => {
                 let q = harness.mk_query(
-                    "internals restructuring migration notes jarvis memory",
+                    "internals restructuring migration notes porque memory",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     None,
                 );
@@ -601,10 +602,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
                 let mut o = harness.base_opts();
                 o.max_budget_items = 3;
                 let q = harness.mk_query(
-                    "jarvis redis postgres qdrant retrieval stack",
+                    "porque redis postgres qdrant retrieval stack",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     None,
                 );
@@ -624,10 +625,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
                 let mut o = harness.base_opts();
                 o.minimum_loaded_before_fallback = 2;
                 let q = harness.mk_query(
-                    "fallback pressure jarvis infra lexically enriched",
+                    "fallback pressure porque infra lexically enriched",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     None,
                 );
@@ -645,10 +646,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             }
             14 => {
                 let q = harness.mk_query(
-                    "jarvis codex reference documentation operators",
+                    "porque codex reference documentation operators",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     None,
                 );
@@ -666,10 +667,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             }
             15 => {
                 let q = harness.mk_query(
-                    "SLA uptime targets incidents reliability jarvis api",
+                    "SLA uptime targets incidents reliability porque api",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     None,
                 );
@@ -702,10 +703,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             }
             17 => {
                 let q = harness.mk_query(
-                    "SLA uptime targets incidents reliability jarvis api",
+                    "SLA uptime targets incidents reliability porque api",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     None,
                 );
@@ -762,10 +763,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
                     })
                     .await?;
                 let q = harness.mk_query(
-                    "profile aware answer style jarvis",
+                    "profile aware answer style porque",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     None,
                 );
@@ -783,7 +784,7 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             }
             20 => {
                 let embed: Vec<f32> = fake_embedding(
-                    &format!("midrun indexed fact jarvis kafka {ctx_token}"),
+                    &format!("midrun indexed fact porque kafka {ctx_token}"),
                     dims,
                 );
                 let embed64: Vec<f64> = embed.iter().map(|x| f64::from(*x)).collect();
@@ -801,7 +802,7 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
                         confidence: 0.88,
                         importance: 0.62,
                         applies_when: None,
-                        projects: vec!["jarvis".into()],
+                        projects: vec!["porque".into()],
                         domain: Some("infra".into()),
                         supersedes_id: None,
                         state: "stable".into(),
@@ -816,10 +817,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
                 );
 
                 let q = harness.mk_query(
-                    "kafka streaming outbox jarvis memory indexing",
+                    "kafka streaming outbox porque memory indexing",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     None,
                 );
@@ -858,7 +859,7 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
                     "minimal envelope no profile goals hydration",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[],
                     None,
                 );
@@ -878,10 +879,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
                 let mut o = harness.base_opts();
                 o.lexical_fallback_snippet = Some("zzz_nonexistent_lexical_nonsense".into());
                 let q = harness.mk_query(
-                    "jarvis postgres still relevant",
+                    "porque postgres still relevant",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     None,
                 );
@@ -899,10 +900,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             }
             24 => {
                 let q = harness.mk_query(
-                    "retrieval logging reinforcement jarvis",
+                    "retrieval logging reinforcement porque",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     None,
                 );
@@ -947,7 +948,7 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
                     "rate limits circuit breakers bulkhead stability",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_b],
                     Some("thorough deep dive with tradeoffs"),
                 );
@@ -983,10 +984,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             }
             28 => {
                 let q = harness.mk_query(
-                    "SLA dev versus prod jarvis stacks",
+                    "SLA dev versus prod porque stacks",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a, ids.goal_b],
                     None,
                 );
@@ -1007,10 +1008,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             29 => {
                 // Planning envelope: differs from ubiquitous execution-mode turns above.
                 let q = harness.mk_query(
-                    "phased rollout risks dependencies jarvis adoption roadmap quarterly",
+                    "phased rollout risks dependencies porque adoption roadmap quarterly",
                     Some("planning"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     Some("bullet risks only"),
                 );
@@ -1032,10 +1033,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
                 o.fallback_candidate_limit = 144;
                 o.max_budget_items = 16;
                 let q = harness.mk_query(
-                    "jarvis memory indexing similarity breadth postgres vectors",
+                    "porque memory indexing similarity breadth postgres vectors",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a, ids.goal_b],
                     None,
                 );
@@ -1054,10 +1055,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             31 => {
                 // Temporal: expired tombstone row should stay filtered unless non-stable/expired paths change.
                 let q = harness.mk_query(
-                    "expired tombstone drill valid_until filtering jarvis infra",
+                    "expired tombstone drill valid_until filtering porque infra",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     None,
                 );
@@ -1075,10 +1076,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             }
             32 => {
                 let q = harness.mk_query(
-                    "future-effective fact rollout anchor valid_from ahead jarvis",
+                    "future-effective fact rollout anchor valid_from ahead porque",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     None,
                 );
@@ -1099,7 +1100,7 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
                     .store
                     .upsert_goal(UpsertGoal {
                         id: Some(ids.goal_a),
-                        statement: "[scenario v2] Ship Jarvis retrieval in prod with Loom-style superglue QA gates."
+                        statement: "[scenario v2] Ship Porque retrieval in prod with strict superglue QA gates."
                             .into(),
                         goal_type: "milestone".into(),
                         status: "active".into(),
@@ -1108,10 +1109,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
                     })
                     .await?;
                 let q = harness.mk_query(
-                    "loom superglue qa gates jarvis rollout milestone production",
+                    "superglue qa gates porque rollout milestone production",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a],
                     Some("one paragraph"),
                 );
@@ -1138,10 +1139,10 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
                     })
                     .await?;
                 let q = harness.mk_query(
-                    "embedding row supports Postgres-first stack layering jarvis retrieval",
+                    "embedding row supports Postgres-first stack layering porque retrieval",
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_b],
                     None,
                 );
@@ -1184,12 +1185,12 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
         if cfg.push_limits && k % 17 == 0 {
             for sub in 1u32..=3u32 {
                 let stress_seed =
-                    format!("extreme_burst{sub}_{k} jarvis memory saturation {ctx_token}");
+                    format!("extreme_burst{sub}_{k} porque memory saturation {ctx_token}");
                 let q = harness.mk_query(
                     &stress_seed,
                     Some("execution"),
                     Some("infra"),
-                    &["jarvis"],
+                    &["porque"],
                     &[ids.goal_a, ids.goal_b],
                     if sub % 2 == 0 {
                         Some("be concise")
@@ -1220,12 +1221,12 @@ pub async fn run() -> Result<ScenarioRunSummary, JarvisMemoryError> {
             continue;
         }
 
-        let stress_seed = format!("stress_rot_{k} jarvis memory retrieval {ctx_token}");
+        let stress_seed = format!("stress_rot_{k} porque memory retrieval {ctx_token}");
         let q = harness.mk_query(
             &stress_seed,
             Some("execution"),
             Some("infra"),
-            &["jarvis"],
+            &["porque"],
             &[ids.goal_a],
             if k % 2 == 0 {
                 Some("concise")
@@ -1352,10 +1353,10 @@ async fn spam_indexed_batch(
     stress_ids: &mut Vec<Uuid>,
     batch_tag: usize,
     count: usize,
-) -> Result<(), JarvisMemoryError> {
+) -> Result<(), PorqueMemoryError> {
     for i in 0..count {
         let seed = format!(
-            "spam_{batch_tag}_{i}_jarvis_throughput_noise {}",
+            "spam_{batch_tag}_{i}_porque_throughput_noise {}",
             harness.ctx_token
         );
         let emb = fake_embedding(&seed, harness.dims);
@@ -1375,7 +1376,7 @@ async fn spam_indexed_batch(
                 confidence: 0.82,
                 importance: (0.4_f32 + ((i % 7) as f32) * 0.06).clamp(0.0, 1.0),
                 applies_when: None,
-                projects: vec!["jarvis".into()],
+                projects: vec!["porque".into()],
                 domain: Some("infra".into()),
                 supersedes_id: None,
                 state: if i % 11 == 0 {
@@ -1409,7 +1410,7 @@ async fn stress_reinforce_push(
     ids: &SeedIds,
     store: &PostgresMemoryStore,
     sid: Option<Uuid>,
-) -> Result<(), JarvisMemoryError> {
+) -> Result<(), PorqueMemoryError> {
     match k % 11 {
         0 | 2 | 5 => {
             let n = out.items.len().max(1);
@@ -1501,7 +1502,7 @@ async fn seed_world(
     ctx_token: &str,
     _run_scope: Uuid,
     dims: usize,
-) -> Result<SeedIds, JarvisMemoryError> {
+) -> Result<SeedIds, PorqueMemoryError> {
     let next_profile_ver = match store.fetch_latest_profile().await? {
         Some(p) => p.version.max(1) + 1,
         None => 1,
@@ -1523,7 +1524,7 @@ async fn seed_world(
     let goal_a = store
         .upsert_goal(UpsertGoal {
             id: Some(Uuid::new_v4()),
-            statement: "Ship Jarvis memory retrieval in production".into(),
+            statement: "Ship Porque memory retrieval in production".into(),
             goal_type: "milestone".into(),
             status: "active".into(),
             confidence: 0.92,
@@ -1546,7 +1547,7 @@ async fn seed_world(
         .upsert_memory(UpsertMemory {
             id: None,
             content: format!(
-                "FACT: Jarvis persistence is Postgres-first; semantic index is optional Qdrant. {ctx_token}",
+                "FACT: Porque persistence is Postgres-first; semantic index is optional Qdrant. {ctx_token}",
             ),
             summary: Some("stack".into()),
             memory_type: MemoryType::Fact,
@@ -1555,7 +1556,7 @@ async fn seed_world(
             confidence: 0.94,
             importance: 0.82,
             applies_when: None,
-            projects: vec!["jarvis".into()],
+            projects: vec!["porque".into()],
             domain: Some("infra".into()),
             supersedes_id: None,
             state: "stable".into(),
@@ -1577,7 +1578,7 @@ async fn seed_world(
             confidence: 0.87,
             importance: 0.65,
             applies_when: None,
-            projects: vec!["jarvis".into()],
+            projects: vec!["porque".into()],
             domain: Some("infra".into()),
             supersedes_id: None,
             state: "stable".into(),
@@ -1648,7 +1649,7 @@ async fn seed_world(
         })
         .await?;
 
-    let embed_fact: Vec<f32> = fake_embedding(&format!("jarvis postgres qdrant {ctx_token}"), dims);
+    let embed_fact: Vec<f32> = fake_embedding(&format!("porque postgres qdrant {ctx_token}"), dims);
     let embed_fact64: Vec<f64> = embed_fact.iter().map(|x| f64::from(*x)).collect();
 
     let vector_fact = store
@@ -1686,7 +1687,7 @@ async fn seed_world(
             confidence: 0.91,
             importance: 0.72,
             applies_when: None,
-            projects: vec!["jarvis".into()],
+            projects: vec!["porque".into()],
             domain: Some("infra".into()),
             supersedes_id: None,
             state: "stable".into(),
@@ -1699,7 +1700,7 @@ async fn seed_world(
         .upsert_memory(UpsertMemory {
             id: None,
             content: format!(
-                "Operational fact: Jarvis API SLO targets 99.95% availability monthly {ctx_token}."
+                "Operational fact: Porque API SLO targets 99.95% availability monthly {ctx_token}."
             ),
             summary: Some("sla_strict".into()),
             memory_type: MemoryType::Fact,
@@ -1708,7 +1709,7 @@ async fn seed_world(
             confidence: 0.93,
             importance: 0.8,
             applies_when: None,
-            projects: vec!["jarvis".into()],
+            projects: vec!["porque".into()],
             domain: Some("reliability".into()),
             supersedes_id: None,
             state: "stable".into(),
@@ -1721,7 +1722,7 @@ async fn seed_world(
         .upsert_memory(UpsertMemory {
             id: None,
             content: format!(
-                "Operational fact: during incidents we temporarily accept 99.0% for Jarvis read path {ctx_token}."
+                "Operational fact: during incidents we temporarily accept 99.0% for Porque read path {ctx_token}."
             ),
             summary: Some("sla_relaxed".into()),
             memory_type: MemoryType::Fact,
@@ -1730,7 +1731,7 @@ async fn seed_world(
             confidence: 0.89,
             importance: 0.78,
             applies_when: None,
-            projects: vec!["jarvis".into()],
+            projects: vec!["porque".into()],
             domain: Some("reliability".into()),
             supersedes_id: None,
             state: "stable".into(),
@@ -1761,7 +1762,7 @@ async fn seed_world(
             confidence: 0.72,
             importance: 0.5,
             applies_when: None,
-            projects: vec!["jarvis".into()],
+            projects: vec!["porque".into()],
             domain: Some("infra".into()),
             supersedes_id: None,
             state: "restructuring".into(),
@@ -1784,7 +1785,7 @@ async fn seed_world(
             confidence: 0.8,
             importance: 0.4,
             applies_when: None,
-            projects: vec!["jarvis".into()],
+            projects: vec!["porque".into()],
             domain: Some("infra".into()),
             supersedes_id: None,
             state: "stable".into(),
@@ -1806,7 +1807,7 @@ async fn seed_world(
             confidence: 0.8,
             importance: 0.4,
             applies_when: None,
-            projects: vec!["jarvis".into()],
+            projects: vec!["porque".into()],
             domain: Some("infra".into()),
             supersedes_id: None,
             state: "stable".into(),
@@ -1971,7 +1972,7 @@ fn fake_embedding(seed: &str, dims: usize) -> Vec<f32> {
 
 async fn build_vector_index(
     run_scope: Uuid,
-) -> Result<Arc<dyn MemoryVectorIndex + Send + Sync>, JarvisMemoryError> {
+) -> Result<Arc<dyn MemoryVectorIndex + Send + Sync>, PorqueMemoryError> {
     #[cfg(feature = "qdrant")]
     {
         if let Ok(url) = std::env::var("QDRANT_URL").map(|s| s.trim().to_owned()) {
@@ -1980,7 +1981,7 @@ async fn build_vector_index(
                     .ok()
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("jarvis_agent_demo_{:x}", run_scope.as_u128()));
+                    .unwrap_or_else(|| format!("porque_agent_demo_{:x}", run_scope.as_u128()));
                 let dims: usize = std::env::var("QDRANT_DIMS")
                     .ok()
                     .and_then(|s| s.parse().ok())

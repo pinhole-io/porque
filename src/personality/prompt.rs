@@ -62,11 +62,8 @@ fn current_input_md(input: &str, explicit: Option<&str>) -> String {
     out
 }
 
-/// Assemble the full system prompt (layers 1–6); user message sent separately to the model.
-pub fn assemble(input: PromptHarnessInput<'_>) -> AssembledPrompt {
+fn assemble_dynamic_parts(input: &PromptHarnessInput<'_>) -> Vec<String> {
     let mut parts = Vec::new();
-
-    parts.push(format!("## Stable character\n\n{STABLE_CHARACTER}\n"));
 
     if let Some(profile) = profile_block(input.retrieval) {
         parts.push(profile);
@@ -98,16 +95,41 @@ pub fn assemble(input: PromptHarnessInput<'_>) -> AssembledPrompt {
         parts.push(recent);
     }
 
+    parts
+}
+
+fn hash_prompt(system_prompt: &str) -> String {
+    format!("{:x}", Sha256::digest(system_prompt.as_bytes()))
+}
+
+/// Profile, mode, memory, graph, restructuring, and recent turns — no stable character or current input.
+///
+/// For embedders (e.g. Harn) that supply stable character separately and send the user message
+/// as the chat user turn.
+pub fn assemble_dynamic(input: PromptHarnessInput<'_>) -> AssembledPrompt {
+    let system_prompt = assemble_dynamic_parts(&input).join("\n");
+    let system_prompt_hash = hash_prompt(&system_prompt);
+    AssembledPrompt {
+        system_prompt,
+        system_prompt_hash,
+    }
+}
+
+/// Assemble the full system prompt (layers 1–6); user message sent separately to the model.
+pub fn assemble(input: PromptHarnessInput<'_>) -> AssembledPrompt {
+    let mut parts = vec![format!("## Stable character\n\n{STABLE_CHARACTER}\n")];
+    parts.extend(assemble_dynamic_parts(&input));
+
     parts.push(current_input_md(
         input.user_input,
         input.explicit_instruction,
     ));
 
     let system_prompt = parts.join("\n");
-    let hash = format!("{:x}", Sha256::digest(system_prompt.as_bytes()));
+    let system_prompt_hash = hash_prompt(&system_prompt);
     AssembledPrompt {
         system_prompt,
-        system_prompt_hash: hash,
+        system_prompt_hash,
     }
 }
 
@@ -142,6 +164,28 @@ pub fn restructuring_supplement_md(
 mod tests {
     use super::*;
     use crate::memory::RetrievalDegraded;
+
+    #[test]
+    fn assemble_dynamic_omits_stable_character() {
+        let retrieval = RetrievalOutput {
+            items: vec![],
+            profile_snapshot: None,
+            active_goals: vec![],
+            degraded: RetrievalDegraded::None,
+        };
+        let assembled = assemble_dynamic(PromptHarnessInput {
+            mode: ConversationMode::Exploration,
+            retrieval: &retrieval,
+            recent_turns: &[],
+            user_input: "hello",
+            explicit_instruction: None,
+            graph_context_md: None,
+            restructuring_md: None,
+        });
+        assert!(!assembled.system_prompt.contains("Stable character"));
+        assert!(assembled.system_prompt.contains("Mode modifier"));
+        assert!(!assembled.system_prompt.contains("## Current input"));
+    }
 
     #[test]
     fn stable_character_present_in_assembled_prompt() {

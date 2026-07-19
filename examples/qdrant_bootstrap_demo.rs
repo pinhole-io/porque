@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! export QDRANT_URL=http://127.0.0.1:6334
-//! export QDRANT_COLLECTION=jarvis_mem_demo
+//! export QDRANT_COLLECTION=porque_mem_demo
 //! export QDRANT_DIMS=4
 //! cargo run --example qdrant_bootstrap_demo
 //! ```
@@ -27,21 +27,21 @@ async fn main() {
 }
 
 #[cfg(feature = "qdrant")]
-async fn run() -> Result<(), jarvis::JarvisMemoryError> {
+async fn run() -> Result<(), porque::PorqueMemoryError> {
     let url = std::env::var("QDRANT_URL").map_err(|_| {
-        jarvis::JarvisMemoryError::InvalidState(
+        porque::PorqueMemoryError::InvalidState(
             "set QDRANT_URL (gRPC, e.g. http://localhost:6334)".into(),
         )
     })?;
 
     if url.trim().is_empty() {
-        return Err(jarvis::JarvisMemoryError::InvalidState(
+        return Err(porque::PorqueMemoryError::InvalidState(
             "QDRANT_URL empty".into(),
         ));
     }
 
     let collection =
-        std::env::var("QDRANT_COLLECTION").unwrap_or_else(|_| "jarvis_mem_demo".into());
+        std::env::var("QDRANT_COLLECTION").unwrap_or_else(|_| "porque_mem_demo".into());
     let dims: usize = std::env::var("QDRANT_DIMS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -58,7 +58,7 @@ async fn run() -> Result<(), jarvis::JarvisMemoryError> {
         dims
     );
 
-    let idx = jarvis::storage::QdrantMemoryIndex::connect(
+    let idx = porque::storage::QdrantMemoryIndex::connect(
         url.trim(),
         api_key.as_deref(),
         collection,

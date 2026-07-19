@@ -1,6 +1,6 @@
-//! Full walkthrough of the `jarvis` memory layer: store APIs, reads, retrieval, reinforcement, outbox, Qdrant.
+//! Full walkthrough of the `porque` memory layer: store APIs, reads, retrieval, reinforcement, outbox, Qdrant.
 //!
-//! From `j.a.r.v.i.s/`:
+//! From `porque/`:
 //!
 //! ```text
 //! export DATABASE_URL=postgres://USER:PASSWORD@HOST:5432/db
@@ -12,11 +12,11 @@
 //! ```text
 //! export REDIS_URL=redis://127.0.0.1/
 //! export QDRANT_URL=http://127.0.0.1:6334
-//! export QDRANT_COLLECTION=jarvis_mem_demo
+//! export QDRANT_COLLECTION=porque_mem_demo
 //! export QDRANT_DIMS=4
 //! ```
 //!
-//! Use a **dedicated** Postgres database for Jarvis (not Loom’s DB) so `_sqlx_migrations` does not clash.
+//! Use a **dedicated** Postgres database for Porque so `_sqlx_migrations` does not clash with other services.
 
 use std::sync::Arc;
 
@@ -25,24 +25,24 @@ use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
-use jarvis::memory::reinforcement::reinforce_pathway;
-use jarvis::memory::{
+use porque::memory::reinforcement::reinforce_pathway;
+use porque::memory::{
     lexical_overlap, MemoryEdgeType, MemoryRetriever, MemoryState, MemoryType, PathwayOutcome,
     RetrievalLogEntry, RetrievalQuery, RetrieveOpts,
 };
-use jarvis::run_memory_migrations;
-use jarvis::storage::traits::{
-    ContradictionResolve, HotContextCache, JarvisMemoryStore, UpsertContradictionEntry, UpsertGoal,
+use porque::run_memory_migrations;
+use porque::storage::traits::{
+    ContradictionResolve, HotContextCache, PorqueMemoryStore, UpsertContradictionEntry, UpsertGoal,
     UpsertMemory, UpsertMemoryEdge, WarmPathBlobCache,
 };
 #[cfg(feature = "qdrant")]
-use jarvis::storage::QdrantMemoryIndex;
-use jarvis::storage::{
+use porque::storage::QdrantMemoryIndex;
+use porque::storage::{
     drain_memory_outbox, InsertProfileVersion, InsertSuccessorHint, LocalHotCache,
     LocalWarmBlobCache, MemoryVectorIndex, NoopVectorIndex, PostgresMemoryStore, RedisHotCache,
     RedisWarmBlobCache,
 };
-use jarvis::JarvisMemoryError;
+use porque::PorqueMemoryError;
 
 /// Shared by rows so `RetrieveOpts::lexical_fallback_snippet` can pull a wide candidate set.
 const LEX_SNIPPET: &str = "example_layer_demo_fb";
@@ -55,9 +55,9 @@ async fn main() {
     }
 }
 
-async fn demo() -> Result<(), JarvisMemoryError> {
+async fn demo() -> Result<(), PorqueMemoryError> {
     let database_url = std::env::var("DATABASE_URL").map_err(|_| {
-        JarvisMemoryError::InvalidState(
+        PorqueMemoryError::InvalidState(
             "DATABASE_URL must be set (see examples/memory_layer_demo.rs header)".into(),
         )
     })?;
@@ -196,7 +196,7 @@ async fn demo() -> Result<(), JarvisMemoryError> {
     let fact_a = store
         .upsert_memory(UpsertMemory {
             id: None,
-            content: format!("Fact A {LEX_SNIPPET} jarvis Postgres."),
+            content: format!("Fact A {LEX_SNIPPET} porque Postgres."),
             summary: Some("A".into()),
             memory_type: MemoryType::Fact,
             valid_from: Some(Utc::now()),
@@ -216,7 +216,7 @@ async fn demo() -> Result<(), JarvisMemoryError> {
     let fact_a = store
         .upsert_memory(UpsertMemory {
             id: Some(fact_a),
-            content: format!("Fact A (updated upsert). {LEX_SNIPPET} jarvis Postgres."),
+            content: format!("Fact A (updated upsert). {LEX_SNIPPET} porque Postgres."),
             summary: Some("A-updated-by-demo".into()),
             memory_type: MemoryType::Fact,
             valid_from: Some(Utc::now()),
@@ -256,7 +256,7 @@ async fn demo() -> Result<(), JarvisMemoryError> {
     let interaction_id = store
         .upsert_memory(UpsertMemory {
             id: None,
-            content: format!("Interaction log: user asked about jarvis memory {LEX_SNIPPET}."),
+            content: format!("Interaction log: user asked about porque memory {LEX_SNIPPET}."),
             summary: None,
             memory_type: MemoryType::Interaction,
             valid_from: Some(Utc::now()),
@@ -454,7 +454,7 @@ async fn demo() -> Result<(), JarvisMemoryError> {
 
     println!(
         "lexical_overlap sample: {:.3}",
-        lexical_overlap("jarvis memory", "We use jarvis memory for durable facts",),
+        lexical_overlap("porque memory", "We use porque memory for durable facts",),
     );
 
     // --- Retriever ---
@@ -484,7 +484,7 @@ async fn demo() -> Result<(), JarvisMemoryError> {
     let q = RetrievalQuery {
         query_vector: embed_f32.clone(),
         embedding_source_text: format!(
-            "jarvis memory pattern_unique_kw infra {LEX_SNIPPET} Postgres"
+            "porque memory pattern_unique_kw infra {LEX_SNIPPET} Postgres"
         ),
         temporal_anchor: Utc::now(),
         mode: None,
@@ -640,14 +640,14 @@ async fn demo() -> Result<(), JarvisMemoryError> {
     Ok(())
 }
 
-async fn build_vector_index() -> Result<Arc<dyn MemoryVectorIndex + Send + Sync>, JarvisMemoryError>
+async fn build_vector_index() -> Result<Arc<dyn MemoryVectorIndex + Send + Sync>, PorqueMemoryError>
 {
     #[cfg(feature = "qdrant")]
     {
         if let Ok(url) = std::env::var("QDRANT_URL").map(|s| s.trim().to_owned()) {
             if !url.is_empty() {
                 let collection =
-                    std::env::var("QDRANT_COLLECTION").unwrap_or_else(|_| "jarvis_mem_demo".into());
+                    std::env::var("QDRANT_COLLECTION").unwrap_or_else(|_| "porque_mem_demo".into());
                 let dims: usize = std::env::var("QDRANT_DIMS")
                     .ok()
                     .and_then(|s| s.parse().ok())

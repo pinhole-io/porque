@@ -3,13 +3,13 @@
 use tracing::warn;
 
 use super::postgres::PostgresMemoryStore;
-use super::traits::{JarvisMemoryStore, MemoryVectorIndex};
+use super::traits::{PorqueMemoryStore, MemoryVectorIndex};
 
 pub async fn drain_memory_outbox(
     store: &PostgresMemoryStore,
     index: &dyn MemoryVectorIndex,
     batch: i64,
-) -> Result<(), crate::JarvisMemoryError> {
+) -> Result<(), crate::PorqueMemoryError> {
     let pending = store.peek_index_outbox(batch).await?;
     if pending.is_empty() {
         return Ok(());

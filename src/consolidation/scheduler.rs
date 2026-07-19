@@ -9,7 +9,7 @@ use crate::consolidation::pattern_extract::{
 };
 use crate::consolidation::restructuring::refresh_domain_metrics;
 use crate::storage::PostgresMemoryStore;
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
 #[derive(Debug, Clone, Copy)]
 pub enum ConsolidationJob {
@@ -30,7 +30,7 @@ pub async fn run_job(
     job: ConsolidationJob,
     store: &PostgresMemoryStore,
     pool: &PgPool,
-) -> Result<serde_json::Value, JarvisMemoryError> {
+) -> Result<serde_json::Value, PorqueMemoryError> {
     let end = Utc::now();
     let start = match job {
         ConsolidationJob::Nightly => end - Duration::days(1),
@@ -72,7 +72,7 @@ async fn run_nightly(
     pool: &PgPool,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-) -> Result<serde_json::Value, JarvisMemoryError> {
+) -> Result<serde_json::Value, PorqueMemoryError> {
     refresh_domain_metrics(pool).await?;
     let patterns = extract_patterns_from_turns(store, pool, start, end).await?;
     let candidate = propose_profile_candidate(store, pool, &patterns).await?;
@@ -87,7 +87,7 @@ async fn run_weekly(
     pool: &PgPool,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-) -> Result<serde_json::Value, JarvisMemoryError> {
+) -> Result<serde_json::Value, PorqueMemoryError> {
     let patterns = extract_patterns_from_turns(store, pool, start, end).await?;
     Ok(serde_json::json!({
         "cross_project_patterns": patterns.len(),
@@ -99,7 +99,7 @@ async fn job_run_exists(
     job_name: &str,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-) -> Result<bool, JarvisMemoryError> {
+) -> Result<bool, PorqueMemoryError> {
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT 1 FROM consolidation_job_runs
@@ -122,7 +122,7 @@ async fn insert_job_run(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     status: &str,
-) -> Result<(), JarvisMemoryError> {
+) -> Result<(), PorqueMemoryError> {
     sqlx::query(
         "INSERT INTO consolidation_job_runs (id, job_name, input_range_start, input_range_end, status)
          VALUES ($1,$2,$3,$4,$5)",
@@ -142,7 +142,7 @@ async fn complete_job_run(
     id: Uuid,
     status: &str,
     result: serde_json::Value,
-) -> Result<(), JarvisMemoryError> {
+) -> Result<(), PorqueMemoryError> {
     sqlx::query(
         "UPDATE consolidation_job_runs SET status = $2, result = $3, completed_at = NOW() WHERE id = $1",
     )
@@ -154,10 +154,16 @@ async fn complete_job_run(
     Ok(())
 }
 
-pub fn spawn_scheduler(store: PostgresMemoryStore, pool: PgPool) {
+/// Background nightly/weekly consolidation. Abort the returned handle to stop.
+pub fn spawn_scheduler(
+    store: PostgresMemoryStore,
+    pool: PgPool,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut nightly = tokio::time::interval(tokio::time::Duration::from_secs(86_400));
         let mut weekly = tokio::time::interval(tokio::time::Duration::from_secs(604_800));
+        nightly.tick().await;
+        weekly.tick().await;
         loop {
             tokio::select! {
                 _ = nightly.tick() => {
@@ -168,5 +174,5 @@ pub fn spawn_scheduler(store: PostgresMemoryStore, pool: PgPool) {
                 }
             }
         }
-    });
+    })
 }

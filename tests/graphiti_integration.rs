@@ -1,25 +1,25 @@
 //! Graphiti sidecar integration (requires local infra).
 //!
 //! ```bash
-//! cd projects/j.a.r.v.i.s
+//! cd projects/porque
 //! make infra-up
-//! export JARVIS_GRAPHITI_URL=http://127.0.0.1:8000
+//! export PORQUE_GRAPHITI_URL=http://127.0.0.1:8000
 //! cargo test --test graphiti_integration -- --ignored --nocapture
 //! ```
 
 use std::sync::Arc;
 
-use jarvis::config::JarvisConfig;
-use jarvis::graphiti::{build_graph_context, messages_for_turn, GraphContextSource};
+use porque::config::PorqueConfig;
+use porque::graphiti::{build_graph_context, messages_for_turn, GraphContextSource};
 use uuid::Uuid;
 
 #[tokio::test]
-#[ignore = "requires Graphiti sidecar (make infra-up) and JARVIS_GRAPHITI_URL"]
+#[ignore = "requires Graphiti sidecar (make infra-up) and PORQUE_GRAPHITI_URL"]
 async fn graphiti_health_fetch_and_ingest_roundtrip() {
-    let _ = std::env::var("JARVIS_GRAPHITI_URL")
-        .expect("set JARVIS_GRAPHITI_URL=http://127.0.0.1:8000");
+    let _ = std::env::var("PORQUE_GRAPHITI_URL")
+        .expect("set PORQUE_GRAPHITI_URL=http://127.0.0.1:8000");
 
-    let config = JarvisConfig::from_env().expect("config");
+    let config = PorqueConfig::from_env().expect("config");
     let client: Arc<dyn GraphContextSource> = build_graph_context(&config);
 
     client.healthcheck().await.expect("graphiti healthcheck");
@@ -49,7 +49,7 @@ async fn graphiti_health_fetch_and_ingest_roundtrip() {
         snapshot.facts.is_empty()
             || matches!(
                 snapshot.degraded,
-                jarvis::graphiti::GraphContextDegraded::None
+                porque::graphiti::GraphContextDegraded::None
             ),
         "unexpected degraded snapshot: {:?}",
         snapshot.degraded

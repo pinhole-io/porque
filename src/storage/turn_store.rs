@@ -6,7 +6,7 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use crate::turn::types::{FeedbackRecord, SessionRecord, TurnRecord};
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
 #[async_trait]
 pub trait TurnStore: Send + Sync {
@@ -14,38 +14,38 @@ pub trait TurnStore: Send + Sync {
         &self,
         id: Option<Uuid>,
         metadata: serde_json::Value,
-    ) -> Result<SessionRecord, JarvisMemoryError>;
+    ) -> Result<SessionRecord, PorqueMemoryError>;
 
-    async fn get_session(&self, id: Uuid) -> Result<SessionRecord, JarvisMemoryError>;
+    async fn get_session(&self, id: Uuid) -> Result<SessionRecord, PorqueMemoryError>;
 
-    async fn next_turn_number(&self, session_id: Uuid) -> Result<i32, JarvisMemoryError>;
+    async fn next_turn_number(&self, session_id: Uuid) -> Result<i32, PorqueMemoryError>;
 
-    async fn insert_turn(&self, turn: InsertTurn) -> Result<TurnRecord, JarvisMemoryError>;
+    async fn insert_turn(&self, turn: InsertTurn) -> Result<TurnRecord, PorqueMemoryError>;
 
     async fn update_turn_response(
         &self,
         turn_id: Uuid,
         response: &str,
-    ) -> Result<(), JarvisMemoryError>;
+    ) -> Result<(), PorqueMemoryError>;
 
     async fn list_recent_turns(
         &self,
         session_id: Uuid,
         limit: i64,
-    ) -> Result<Vec<TurnRecord>, JarvisMemoryError>;
+    ) -> Result<Vec<TurnRecord>, PorqueMemoryError>;
 
-    async fn get_turn(&self, turn_id: Uuid) -> Result<TurnRecord, JarvisMemoryError>;
+    async fn get_turn(&self, turn_id: Uuid) -> Result<TurnRecord, PorqueMemoryError>;
 
     async fn insert_feedback(
         &self,
         row: InsertFeedback,
-    ) -> Result<FeedbackRecord, JarvisMemoryError>;
+    ) -> Result<FeedbackRecord, PorqueMemoryError>;
 
     async fn list_turns_in_range(
         &self,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-    ) -> Result<Vec<TurnRecord>, JarvisMemoryError>;
+    ) -> Result<Vec<TurnRecord>, PorqueMemoryError>;
 }
 
 pub struct InsertTurn {
@@ -129,7 +129,7 @@ impl TurnStore for PostgresTurnStore {
         &self,
         id: Option<Uuid>,
         metadata: serde_json::Value,
-    ) -> Result<SessionRecord, JarvisMemoryError> {
+    ) -> Result<SessionRecord, PorqueMemoryError> {
         let id = id.unwrap_or_else(Uuid::new_v4);
         let row: SessionRow = sqlx::query_as(
             "INSERT INTO sessions (id, metadata) VALUES ($1, $2)
@@ -146,13 +146,13 @@ impl TurnStore for PostgresTurnStore {
         })
     }
 
-    async fn get_session(&self, id: Uuid) -> Result<SessionRecord, JarvisMemoryError> {
+    async fn get_session(&self, id: Uuid) -> Result<SessionRecord, PorqueMemoryError> {
         let row: SessionRow =
             sqlx::query_as("SELECT id, created_at, metadata FROM sessions WHERE id = $1")
                 .bind(id)
                 .fetch_optional(&self.pool)
                 .await?
-                .ok_or(JarvisMemoryError::SessionNotFound(id))?;
+                .ok_or(PorqueMemoryError::SessionNotFound(id))?;
         Ok(SessionRecord {
             id: row.id,
             created_at: row.created_at,
@@ -160,7 +160,7 @@ impl TurnStore for PostgresTurnStore {
         })
     }
 
-    async fn next_turn_number(&self, session_id: Uuid) -> Result<i32, JarvisMemoryError> {
+    async fn next_turn_number(&self, session_id: Uuid) -> Result<i32, PorqueMemoryError> {
         let n: Option<i32> =
             sqlx::query_scalar("SELECT MAX(turn_number) FROM turns WHERE session_id = $1")
                 .bind(session_id)
@@ -169,7 +169,7 @@ impl TurnStore for PostgresTurnStore {
         Ok(n.unwrap_or(0) + 1)
     }
 
-    async fn insert_turn(&self, turn: InsertTurn) -> Result<TurnRecord, JarvisMemoryError> {
+    async fn insert_turn(&self, turn: InsertTurn) -> Result<TurnRecord, PorqueMemoryError> {
         let id = turn.id.unwrap_or_else(Uuid::new_v4);
         let row: TurnRow = sqlx::query_as(
             "INSERT INTO turns (
@@ -202,7 +202,7 @@ impl TurnStore for PostgresTurnStore {
         &self,
         turn_id: Uuid,
         response: &str,
-    ) -> Result<(), JarvisMemoryError> {
+    ) -> Result<(), PorqueMemoryError> {
         let n = sqlx::query("UPDATE turns SET response = $2 WHERE id = $1")
             .bind(turn_id)
             .bind(response)
@@ -210,7 +210,7 @@ impl TurnStore for PostgresTurnStore {
             .await?
             .rows_affected();
         if n == 0 {
-            return Err(JarvisMemoryError::TurnNotFound(turn_id));
+            return Err(PorqueMemoryError::TurnNotFound(turn_id));
         }
         Ok(())
     }
@@ -219,7 +219,7 @@ impl TurnStore for PostgresTurnStore {
         &self,
         session_id: Uuid,
         limit: i64,
-    ) -> Result<Vec<TurnRecord>, JarvisMemoryError> {
+    ) -> Result<Vec<TurnRecord>, PorqueMemoryError> {
         let rows: Vec<TurnRow> = sqlx::query_as(
             "SELECT id, session_id, turn_number, input, modality, mode, mode_confidence,
                     system_prompt_hash, retrieval_query_id, response, restructuring_state,
@@ -234,7 +234,7 @@ impl TurnStore for PostgresTurnStore {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    async fn get_turn(&self, turn_id: Uuid) -> Result<TurnRecord, JarvisMemoryError> {
+    async fn get_turn(&self, turn_id: Uuid) -> Result<TurnRecord, PorqueMemoryError> {
         let row: TurnRow = sqlx::query_as(
             "SELECT id, session_id, turn_number, input, modality, mode, mode_confidence,
                     system_prompt_hash, retrieval_query_id, response, restructuring_state,
@@ -244,14 +244,14 @@ impl TurnStore for PostgresTurnStore {
         .bind(turn_id)
         .fetch_optional(&self.pool)
         .await?
-        .ok_or(JarvisMemoryError::TurnNotFound(turn_id))?;
+        .ok_or(PorqueMemoryError::TurnNotFound(turn_id))?;
         Ok(row.into())
     }
 
     async fn insert_feedback(
         &self,
         row: InsertFeedback,
-    ) -> Result<FeedbackRecord, JarvisMemoryError> {
+    ) -> Result<FeedbackRecord, PorqueMemoryError> {
         let id = row.id.unwrap_or_else(Uuid::new_v4);
         let fb: FeedbackRow = sqlx::query_as(
             "INSERT INTO feedback_signals
@@ -276,7 +276,7 @@ impl TurnStore for PostgresTurnStore {
         &self,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-    ) -> Result<Vec<TurnRecord>, JarvisMemoryError> {
+    ) -> Result<Vec<TurnRecord>, PorqueMemoryError> {
         let rows: Vec<TurnRow> = sqlx::query_as(
             "SELECT id, session_id, turn_number, input, modality, mode, mode_confidence,
                     system_prompt_hash, retrieval_query_id, response, restructuring_state,

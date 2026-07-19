@@ -1,10 +1,10 @@
-//! Pathway reinforcement — thin façade over [`JarvisMemoryStore::apply_reinforcement`](crate::storage::traits::JarvisMemoryStore).
+//! Pathway reinforcement — thin façade over [`PorqueMemoryStore::apply_reinforcement`](crate::storage::traits::PorqueMemoryStore).
 
 use uuid::Uuid;
 
 use crate::memory::PathwayOutcome;
-use crate::storage::traits::{InsertSuccessorHint, JarvisMemoryStore};
-use crate::JarvisMemoryError;
+use crate::storage::traits::{InsertSuccessorHint, PorqueMemoryStore};
+use crate::PorqueMemoryError;
 
 pub async fn reinforce_pathway<S>(
     store: &S,
@@ -13,9 +13,9 @@ pub async fn reinforce_pathway<S>(
     correction_hint: Option<InsertSuccessorHint>,
     query_correlation_id: Option<Uuid>,
     session_id: Option<Uuid>,
-) -> Result<(), JarvisMemoryError>
+) -> Result<(), PorqueMemoryError>
 where
-    S: JarvisMemoryStore + ?Sized + Send + Sync,
+    S: PorqueMemoryStore + ?Sized + Send + Sync,
 {
     store
         .apply_reinforcement(

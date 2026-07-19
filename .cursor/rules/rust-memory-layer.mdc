@@ -1,10 +1,10 @@
 ---
-description: Jarvis Rust memory pipeline — retrieval order, sqlx, integration tests
+description: Porque Rust memory pipeline — retrieval order, sqlx, integration tests
 globs: "**/*.rs"
 alwaysApply: false
 ---
 
-# Jarvis Rust conventions
+# Porque Rust conventions
 
 ## Retrieval pipeline order
 

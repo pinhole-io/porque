@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::storage::traits::WarmPathBlobCache;
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
 #[derive(Default)]
 pub struct LocalWarmBlobCache {
@@ -24,11 +24,11 @@ impl LocalWarmBlobCache {
 
 #[async_trait]
 impl WarmPathBlobCache for LocalWarmBlobCache {
-    async fn get_json(&self, key: &str) -> Result<Option<Value>, JarvisMemoryError> {
+    async fn get_json(&self, key: &str) -> Result<Option<Value>, PorqueMemoryError> {
         let guard = self
             .inner
             .lock()
-            .map_err(|_| JarvisMemoryError::Redis("warm cache lock poisoned".into()))?;
+            .map_err(|_| PorqueMemoryError::Redis("warm cache lock poisoned".into()))?;
         Ok(guard.get(key).cloned())
     }
 
@@ -37,11 +37,11 @@ impl WarmPathBlobCache for LocalWarmBlobCache {
         key: &str,
         value: Value,
         _ttl_secs: u64,
-    ) -> Result<(), JarvisMemoryError> {
+    ) -> Result<(), PorqueMemoryError> {
         let mut guard = self
             .inner
             .lock()
-            .map_err(|_| JarvisMemoryError::Redis("warm cache lock poisoned".into()))?;
+            .map_err(|_| PorqueMemoryError::Redis("warm cache lock poisoned".into()))?;
         guard.insert(key.to_string(), value);
         Ok(())
     }

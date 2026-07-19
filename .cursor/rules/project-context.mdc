@@ -1,42 +1,39 @@
 ---
-description: Jarvis memory layer — boundaries with Loom, persona SSOT, features
+description: Porque memory layer — boundaries, persona SSOT, features
 alwaysApply: true
 ---
 
-# j.a.r.v.i.s (crate: `jarvis`)
+# porque (crate: `porque`)
 
-Personal intelligence / memory layer at `projects/j.a.r.v.i.s/`.
+Personal intelligence / memory layer at `projects/porque/`.
 
-## Boundary with Loom
+## Boundary
 
-| Jarvis | Loom |
-|--------|------|
-| What, why, who, when | How (agents, tools, workflows) |
-| Memory, persona, retrieval | Restate orchestration, Sandy execution |
-
-Do **not** add plugin systems, workflow engines, or agent runners here.
+Porque owns what, why, who, and when: memory, persona, retrieval, profile, and
+turns. Do **not** add plugin systems, workflow engines, or agent runners here.
 
 ## Postgres
 
-- Use a **separate database** from Loom (`JARVIS_DATABASE_URL` vs `LOOM_POSTGRES_URL`).
-- Never share `_sqlx_migrations` with `projects/loom/migrations`.
-- Migrations live in `migrations/`; run via `jarvis::run_memory_migrations` or sqlx.
+- Use a **dedicated** Porque database (`PORQUE_DATABASE_URL` / `DATABASE_URL`).
+- Never share `_sqlx_migrations` with other services.
+- Migrations live in `migrations/`; run via `porque::run_memory_migrations` or sqlx.
 
 ## Persona SSOT
 
 - Source: `prompts/stable_character.md`
-- Code: `jarvis::persona::STABLE_CHARACTER`
+- Code: `porque::persona::STABLE_CHARACTER`
 
 ## Features
 
 - `qdrant` (default) — semantic index via Qdrant
-- `scenario-harness` — scripted multi-turn demos with loom
+- `server` (default) — `porqued` HTTP service
+- `scenario-harness` — scripted multi-turn demos
 
 ## Docs
 
-- `docs/architecture.md`, `docs/loom-integration.md`, `docs/memory-runbook.md`, `docs/graphiti-integration.md`
+- `docs/architecture.md`, `docs/memory-runbook.md`, `docs/graphiti-integration.md`
 
 ## Graphiti (optional)
 
-- External entity graph via HTTP sidecar (`JARVIS_GRAPHITI_URL`); Postgres remains SSOT for profile/goals/patterns.
+- External entity graph via HTTP sidecar (`PORQUE_GRAPHITI_URL`); Postgres remains SSOT for profile/goals/patterns.
 - Local stack: `make infra-up` in this crate (Neo4j + Graphiti in `.docker/`).

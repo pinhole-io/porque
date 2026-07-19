@@ -4,15 +4,15 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::memory::{ContextCondition, MemoryType};
-use crate::storage::{InsertProfileVersion, JarvisMemoryStore, PostgresMemoryStore, UpsertMemory};
-use crate::JarvisMemoryError;
+use crate::storage::{InsertProfileVersion, PorqueMemoryStore, PostgresMemoryStore, UpsertMemory};
+use crate::PorqueMemoryError;
 
 pub async fn extract_patterns_from_turns(
     store: &PostgresMemoryStore,
     pool: &PgPool,
     start: chrono::DateTime<chrono::Utc>,
     end: chrono::DateTime<chrono::Utc>,
-) -> Result<Vec<Uuid>, JarvisMemoryError> {
+) -> Result<Vec<Uuid>, PorqueMemoryError> {
     let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT id, input, COALESCE(response, '') FROM turns
          WHERE created_at >= $1 AND created_at < $2 AND response IS NOT NULL",
@@ -38,7 +38,7 @@ pub async fn extract_patterns_from_turns(
             domains: vec![],
             preference_group: Some("consolidation".into()),
         };
-        let id = JarvisMemoryStore::upsert_memory(
+        let id = PorqueMemoryStore::upsert_memory(
             store,
             UpsertMemory {
                 id: None,
@@ -68,11 +68,11 @@ pub async fn propose_profile_candidate(
     store: &PostgresMemoryStore,
     pool: &PgPool,
     pattern_ids: &[Uuid],
-) -> Result<Option<Uuid>, JarvisMemoryError> {
+) -> Result<Option<Uuid>, PorqueMemoryError> {
     if pattern_ids.is_empty() {
         return Ok(None);
     }
-    let latest = JarvisMemoryStore::fetch_latest_profile(store).await?;
+    let latest = PorqueMemoryStore::fetch_latest_profile(store).await?;
     let next_version = latest.as_ref().map(|p| p.version + 1).unwrap_or(1);
     let mut profile_data = latest
         .map(|p| p.profile_data)
@@ -107,7 +107,7 @@ pub async fn apply_profile_candidate(
     store: &PostgresMemoryStore,
     pool: &PgPool,
     candidate_id: Uuid,
-) -> Result<Uuid, JarvisMemoryError> {
+) -> Result<Uuid, PorqueMemoryError> {
     let row: (i32, serde_json::Value, Vec<Uuid>) = sqlx::query_as(
         "SELECT proposed_version, profile_data, derived_from FROM profile_candidates
          WHERE id = $1 AND status = 'pending'",
@@ -115,9 +115,9 @@ pub async fn apply_profile_candidate(
     .bind(candidate_id)
     .fetch_optional(pool)
     .await?
-    .ok_or_else(|| JarvisMemoryError::NotFound(format!("candidate {candidate_id}")))?;
+    .ok_or_else(|| PorqueMemoryError::NotFound(format!("candidate {candidate_id}")))?;
 
-    let profile_id = JarvisMemoryStore::insert_profile_version(
+    let profile_id = PorqueMemoryStore::insert_profile_version(
         store,
         InsertProfileVersion {
             id: None,

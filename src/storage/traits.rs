@@ -9,13 +9,13 @@ use crate::memory::{
     ContradictionRecord, GoalRecord, MemoryEdge, MemoryEdgeType, MemoryRecord, MemoryType,
     PathwayOutcome, RetrievalLogEntry, UserProfileVersion,
 };
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
 #[async_trait]
-pub trait JarvisMemoryStore: Send + Sync {
-    async fn upsert_memory(&self, mem: UpsertMemory) -> Result<Uuid, JarvisMemoryError>;
+pub trait PorqueMemoryStore: Send + Sync {
+    async fn upsert_memory(&self, mem: UpsertMemory) -> Result<Uuid, PorqueMemoryError>;
 
-    async fn fetch_memories(&self, ids: &[Uuid]) -> Result<Vec<MemoryRecord>, JarvisMemoryError>;
+    async fn fetch_memories(&self, ids: &[Uuid]) -> Result<Vec<MemoryRecord>, PorqueMemoryError>;
 
     /// Fallback when vector search is unavailable or returns nothing useful.
     async fn fallback_candidates(
@@ -23,12 +23,12 @@ pub trait JarvisMemoryStore: Send + Sync {
         anchor: DateTime<Utc>,
         lexical: Option<&str>,
         limit: i64,
-    ) -> Result<Vec<MemoryRecord>, JarvisMemoryError>;
+    ) -> Result<Vec<MemoryRecord>, PorqueMemoryError>;
 
     async fn append_retrieval_logs(
         &self,
         rows: &[RetrievalLogEntry],
-    ) -> Result<(), JarvisMemoryError>;
+    ) -> Result<(), PorqueMemoryError>;
 
     async fn apply_reinforcement(
         &self,
@@ -37,82 +37,82 @@ pub trait JarvisMemoryStore: Send + Sync {
         correction_hint: Option<InsertSuccessorHint>,
         query_correlation_id: Option<Uuid>,
         session_id: Option<Uuid>,
-    ) -> Result<(), JarvisMemoryError>;
+    ) -> Result<(), PorqueMemoryError>;
 
     async fn peek_index_outbox(
         &self,
         batch: i64,
-    ) -> Result<Vec<IndexOutboxItem>, JarvisMemoryError>;
+    ) -> Result<Vec<IndexOutboxItem>, PorqueMemoryError>;
 
     async fn mark_outbox_processed_ids(
         &self,
         outbox_row_ids: &[i64],
-    ) -> Result<(), JarvisMemoryError>;
+    ) -> Result<(), PorqueMemoryError>;
 
     /// Latest consolidated profile snapshot (deterministic: highest `version`, then newest `created_at`).
-    async fn fetch_latest_profile(&self) -> Result<Option<UserProfileVersion>, JarvisMemoryError>;
+    async fn fetch_latest_profile(&self) -> Result<Option<UserProfileVersion>, PorqueMemoryError>;
 
     async fn insert_profile_version(
         &self,
         row: InsertProfileVersion,
-    ) -> Result<Uuid, JarvisMemoryError>;
+    ) -> Result<Uuid, PorqueMemoryError>;
 
-    async fn upsert_goal(&self, row: UpsertGoal) -> Result<Uuid, JarvisMemoryError>;
+    async fn upsert_goal(&self, row: UpsertGoal) -> Result<Uuid, PorqueMemoryError>;
 
     /// Rows with `status = active` intersecting `ids`; reorder with [`sort_goals_by_query_order`](crate::memory::sort_goals_by_query_order).
     async fn fetch_active_goals_by_ids(
         &self,
         ids: &[Uuid],
-    ) -> Result<Vec<GoalRecord>, JarvisMemoryError>;
+    ) -> Result<Vec<GoalRecord>, PorqueMemoryError>;
 
     /// Most recently updated **`active`** goals (no id filter); used when no session-pinned subset exists.
     async fn fetch_latest_active_goals(
         &self,
         limit: i64,
-    ) -> Result<Vec<GoalRecord>, JarvisMemoryError>;
+    ) -> Result<Vec<GoalRecord>, PorqueMemoryError>;
 
     /// Memory ids inside `ids` such that another row has `supersedes_id = that id`.
     async fn superseded_targets_among_ids(
         &self,
         ids: &[Uuid],
-    ) -> Result<Vec<Uuid>, JarvisMemoryError>;
+    ) -> Result<Vec<Uuid>, PorqueMemoryError>;
 
-    async fn upsert_memory_edge(&self, row: UpsertMemoryEdge) -> Result<(), JarvisMemoryError>;
+    async fn upsert_memory_edge(&self, row: UpsertMemoryEdge) -> Result<(), PorqueMemoryError>;
 
     async fn delete_memory_edge(
         &self,
         from_id: Uuid,
         to_id: Uuid,
         edge_type: MemoryEdgeType,
-    ) -> Result<(), JarvisMemoryError>;
+    ) -> Result<(), PorqueMemoryError>;
 
     async fn fetch_memory_edges_touching(
         &self,
         memory_id: Uuid,
-    ) -> Result<Vec<MemoryEdge>, JarvisMemoryError>;
+    ) -> Result<Vec<MemoryEdge>, PorqueMemoryError>;
 
     async fn insert_contradiction(
         &self,
         row: UpsertContradictionEntry,
-    ) -> Result<Uuid, JarvisMemoryError>;
+    ) -> Result<Uuid, PorqueMemoryError>;
 
     async fn fetch_contradictions_for_memory(
         &self,
         memory_id: Uuid,
         include_resolved: bool,
-    ) -> Result<Vec<ContradictionRecord>, JarvisMemoryError>;
+    ) -> Result<Vec<ContradictionRecord>, PorqueMemoryError>;
 
     /// Open contradictions overlapping `ids`: each row touches at least one id in the batch (`state != resolved`).
     async fn fetch_active_contradictions_touching_any(
         &self,
         ids: &[Uuid],
-    ) -> Result<Vec<ContradictionRecord>, JarvisMemoryError>;
+    ) -> Result<Vec<ContradictionRecord>, PorqueMemoryError>;
 
     async fn resolve_contradiction_record(
         &self,
         id: Uuid,
         hint: ContradictionResolve,
-    ) -> Result<(), JarvisMemoryError>;
+    ) -> Result<(), PorqueMemoryError>;
 }
 
 pub struct InsertProfileVersion {
@@ -188,16 +188,16 @@ pub trait MemoryVectorIndex: Send + Sync {
         &self,
         vector: &[f32],
         limit: usize,
-    ) -> Result<Vec<Uuid>, JarvisMemoryError>;
+    ) -> Result<Vec<Uuid>, PorqueMemoryError>;
 
     async fn upsert_memory_vector(
         &self,
         id: Uuid,
         vector: Vec<f32>,
         payload: Value,
-    ) -> Result<(), JarvisMemoryError>;
+    ) -> Result<(), PorqueMemoryError>;
 
-    async fn delete_memory_vector(&self, id: Uuid) -> Result<(), JarvisMemoryError>;
+    async fn delete_memory_vector(&self, id: Uuid) -> Result<(), PorqueMemoryError>;
 
     fn dimensions(&self) -> usize;
 
@@ -207,25 +207,25 @@ pub trait MemoryVectorIndex: Send + Sync {
 
 #[async_trait]
 pub trait HotContextCache: Send + Sync {
-    async fn get_hint_ids(&self, key: &str) -> Result<Option<Vec<Uuid>>, JarvisMemoryError>;
+    async fn get_hint_ids(&self, key: &str) -> Result<Option<Vec<Uuid>>, PorqueMemoryError>;
 
     async fn set_hint_ids(
         &self,
         key: &str,
         ids: &[Uuid],
         ttl_secs: u64,
-    ) -> Result<(), JarvisMemoryError>;
+    ) -> Result<(), PorqueMemoryError>;
 }
 
 /// Redis-style cache for profile snapshots, goal lists, session working memory (JSON blobs).
 #[async_trait]
 pub trait WarmPathBlobCache: Send + Sync {
-    async fn get_json(&self, key: &str) -> Result<Option<Value>, JarvisMemoryError>;
+    async fn get_json(&self, key: &str) -> Result<Option<Value>, PorqueMemoryError>;
 
     async fn set_json(
         &self,
         key: &str,
         value: Value,
         ttl_secs: u64,
-    ) -> Result<(), JarvisMemoryError>;
+    ) -> Result<(), PorqueMemoryError>;
 }

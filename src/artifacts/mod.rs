@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtifactRecord {
@@ -48,7 +48,7 @@ impl ArtifactStore {
     pub async fn create(
         &self,
         req: CreateArtifactRequest,
-    ) -> Result<ArtifactRecord, JarvisMemoryError> {
+    ) -> Result<ArtifactRecord, PorqueMemoryError> {
         let id = Uuid::new_v4();
         let version = if req.supersedes_id.is_some() { 2 } else { 1 };
 
@@ -76,7 +76,7 @@ impl ArtifactStore {
         self.get(id).await
     }
 
-    pub async fn get(&self, id: Uuid) -> Result<ArtifactRecord, JarvisMemoryError> {
+    pub async fn get(&self, id: Uuid) -> Result<ArtifactRecord, PorqueMemoryError> {
         #[derive(FromRow)]
         struct Row {
             id: Uuid,
@@ -102,7 +102,7 @@ impl ArtifactStore {
         .bind(id)
         .fetch_optional(&self.pool)
         .await?
-        .ok_or(JarvisMemoryError::ArtifactNotFound(id))?;
+        .ok_or(PorqueMemoryError::ArtifactNotFound(id))?;
 
         Ok(ArtifactRecord {
             id: row.id,
@@ -123,7 +123,7 @@ impl ArtifactStore {
         &self,
         domain: &str,
         limit: i64,
-    ) -> Result<Vec<ArtifactRecord>, JarvisMemoryError> {
+    ) -> Result<Vec<ArtifactRecord>, PorqueMemoryError> {
         let ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM artifacts WHERE domain = $1 AND supersedes_id IS NULL
              ORDER BY created_at DESC LIMIT $2",

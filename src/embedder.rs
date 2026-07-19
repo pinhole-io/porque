@@ -6,13 +6,13 @@ use async_trait::async_trait;
 #[cfg(feature = "server")]
 use serde::Deserialize;
 
-use crate::JarvisMemoryError;
+use crate::PorqueMemoryError;
 
 #[async_trait]
-pub trait JarvisEmbedder: Send + Sync {
+pub trait PorqueEmbedder: Send + Sync {
     fn vector_dimensions(&self) -> usize;
 
-    async fn embed(&self, source_text_for_model: &str) -> Result<Vec<f32>, JarvisMemoryError>;
+    async fn embed(&self, source_text_for_model: &str) -> Result<Vec<f32>, PorqueMemoryError>;
 }
 
 /// Dense zero vector sized for [`NoopVectorIndex`](crate::storage::NoopVectorIndex).
@@ -28,12 +28,12 @@ impl LexicalNoopEmbedder {
 }
 
 #[async_trait]
-impl JarvisEmbedder for LexicalNoopEmbedder {
+impl PorqueEmbedder for LexicalNoopEmbedder {
     fn vector_dimensions(&self) -> usize {
         self.dims
     }
 
-    async fn embed(&self, _source_text_for_model: &str) -> Result<Vec<f32>, JarvisMemoryError> {
+    async fn embed(&self, _source_text_for_model: &str) -> Result<Vec<f32>, PorqueMemoryError> {
         Ok(vec![0.0_f32; self.dims])
     }
 }
@@ -52,7 +52,7 @@ struct EmbeddingRow {
 
 /// OpenAI-compatible embeddings HTTP client.
 #[cfg(feature = "server")]
-pub struct OpenAiJarvisEmbedder {
+pub struct OpenAiPorqueEmbedder {
     dims: usize,
     model_id: String,
     http: reqwest::Client,
@@ -61,18 +61,18 @@ pub struct OpenAiJarvisEmbedder {
 }
 
 #[cfg(feature = "server")]
-impl OpenAiJarvisEmbedder {
+impl OpenAiPorqueEmbedder {
     pub fn new(
         base_url: &str,
         api_key: &str,
         model_id: &str,
         dimensions: usize,
-    ) -> Result<Self, JarvisMemoryError> {
+    ) -> Result<Self, PorqueMemoryError> {
         let endpoint = format!("{}/v1/embeddings", base_url.trim_end_matches('/'));
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
             .build()
-            .map_err(|e| JarvisMemoryError::InvalidState(format!("embedder HTTP client: {e}")))?;
+            .map_err(|e| PorqueMemoryError::InvalidState(format!("embedder HTTP client: {e}")))?;
         Ok(Self {
             dims: dimensions.max(1),
             model_id: model_id.trim().to_string(),
@@ -85,12 +85,12 @@ impl OpenAiJarvisEmbedder {
 
 #[cfg(feature = "server")]
 #[async_trait]
-impl JarvisEmbedder for OpenAiJarvisEmbedder {
+impl PorqueEmbedder for OpenAiPorqueEmbedder {
     fn vector_dimensions(&self) -> usize {
         self.dims
     }
 
-    async fn embed(&self, source_text_for_model: &str) -> Result<Vec<f32>, JarvisMemoryError> {
+    async fn embed(&self, source_text_for_model: &str) -> Result<Vec<f32>, PorqueMemoryError> {
         let trimmed = source_text_for_model.trim();
         if trimmed.is_empty() {
             return Ok(vec![0.0_f32; self.dims]);
@@ -110,12 +110,12 @@ impl JarvisEmbedder for OpenAiJarvisEmbedder {
             .json(&body)
             .send()
             .await
-            .map_err(|e| JarvisMemoryError::InvalidState(format!("embeddings HTTP: {e}")))?;
+            .map_err(|e| PorqueMemoryError::InvalidState(format!("embeddings HTTP: {e}")))?;
 
         if !res.status().is_success() {
             let status = res.status();
             let err_body = res.text().await.unwrap_or_else(|_| "(no body)".into());
-            return Err(JarvisMemoryError::InvalidState(format!(
+            return Err(PorqueMemoryError::InvalidState(format!(
                 "embeddings API {status}: {err_body}"
             )));
         }
@@ -123,14 +123,14 @@ impl JarvisEmbedder for OpenAiJarvisEmbedder {
         let parsed: EmbeddingsEnvelope = res
             .json()
             .await
-            .map_err(|e| JarvisMemoryError::InvalidState(format!("embeddings decode: {e}")))?;
+            .map_err(|e| PorqueMemoryError::InvalidState(format!("embeddings decode: {e}")))?;
 
         let mut v = parsed
             .data
             .first()
             .map(|row| row.embedding.clone())
             .ok_or_else(|| {
-                JarvisMemoryError::InvalidState("embeddings missing data[].embedding".into())
+                PorqueMemoryError::InvalidState("embeddings missing data[].embedding".into())
             })?;
 
         match v.len().cmp(&self.dims) {
@@ -154,27 +154,27 @@ pub fn build_embedder(
     base_url: &str,
     api_key: Option<&str>,
     model_id: &str,
-) -> Arc<dyn JarvisEmbedder + Send + Sync> {
+) -> Arc<dyn PorqueEmbedder + Send + Sync> {
     let dims = dimensions.max(1);
     match kind.trim().to_ascii_lowercase().as_str() {
         #[cfg(feature = "server")]
         "openai" => {
             if let Some(key) = api_key.filter(|k| !k.is_empty()) {
-                match OpenAiJarvisEmbedder::new(base_url, key, model_id, dims) {
+                match OpenAiPorqueEmbedder::new(base_url, key, model_id, dims) {
                     Ok(e) => return Arc::new(e),
                     Err(e) => {
                         tracing::warn!(error = %e, "OpenAI embedder init failed; using lexical");
                     }
                 }
             } else {
-                tracing::warn!("JARVIS_EMBEDDER=openai but OPENAI_API_KEY missing; using lexical");
+                tracing::warn!("PORQUE_EMBEDDER=openai but OPENAI_API_KEY missing; using lexical");
             }
             Arc::new(LexicalNoopEmbedder::new(dims))
         }
         #[cfg(not(feature = "server"))]
         "openai" => {
             let _ = (base_url, api_key, model_id);
-            tracing::warn!("JARVIS_EMBEDDER=openai requires jarvis `server` feature; using lexical");
+            tracing::warn!("PORQUE_EMBEDDER=openai requires porque `server` feature; using lexical");
             Arc::new(LexicalNoopEmbedder::new(dims))
         }
         _ => Arc::new(LexicalNoopEmbedder::new(dims)),

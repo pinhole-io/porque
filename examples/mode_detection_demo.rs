@@ -4,7 +4,7 @@
 //! cargo run --example mode_detection_demo
 //! ```
 
-use jarvis::personality::detect_mode;
+use porque::personality::detect_mode;
 
 fn main() {
     let samples: &[(&str, &str)] = &[
