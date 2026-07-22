@@ -94,7 +94,9 @@ impl QdrantMemoryIndex {
         collection: impl Into<String>,
         dims: usize,
     ) -> Result<Self, PorqueMemoryError> {
-        let mut b = Qdrant::from_url(url);
+        // Skip the client/server version println — it writes to stdout and punches
+        // through Ratatui when harn embeds the agent in the TUI process.
+        let mut b = Qdrant::from_url(url).skip_compatibility_check();
         if let Some(k) = api_key {
             if !k.is_empty() {
                 b = b.api_key(k);
