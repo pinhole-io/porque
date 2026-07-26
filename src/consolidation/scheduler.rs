@@ -155,10 +155,7 @@ async fn complete_job_run(
 }
 
 /// Background nightly/weekly consolidation. Abort the returned handle to stop.
-pub fn spawn_scheduler(
-    store: PostgresMemoryStore,
-    pool: PgPool,
-) -> tokio::task::JoinHandle<()> {
+pub fn spawn_scheduler(store: PostgresMemoryStore, pool: PgPool) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut nightly = tokio::time::interval(tokio::time::Duration::from_secs(86_400));
         let mut weekly = tokio::time::interval(tokio::time::Duration::from_secs(604_800));

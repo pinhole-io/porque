@@ -20,7 +20,7 @@ pub use postgres::PostgresMemoryStore;
 pub use redis_cache::{RedisHotCache, RedisWarmBlobCache};
 pub use traits::{
     ContradictionResolve, HotContextCache, IndexOutboxItem, InsertProfileVersion,
-    InsertSuccessorHint, PorqueMemoryStore, MemoryVectorIndex, UpsertContradictionEntry,
+    InsertSuccessorHint, MemoryVectorIndex, PorqueMemoryStore, UpsertContradictionEntry,
     UpsertGoal, UpsertMemory, UpsertMemoryEdge, WarmPathBlobCache,
 };
 

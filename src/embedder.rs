@@ -174,7 +174,9 @@ pub fn build_embedder(
         #[cfg(not(feature = "server"))]
         "openai" => {
             let _ = (base_url, api_key, model_id);
-            tracing::warn!("PORQUE_EMBEDDER=openai requires porque `server` feature; using lexical");
+            tracing::warn!(
+                "PORQUE_EMBEDDER=openai requires porque `server` feature; using lexical"
+            );
             Arc::new(LexicalNoopEmbedder::new(dims))
         }
         _ => Arc::new(LexicalNoopEmbedder::new(dims)),

@@ -18,15 +18,13 @@ use crate::personality::{
     assemble, assemble_dynamic, detect_mode, restructuring_supplement_md, PromptHarnessInput,
 };
 use crate::storage::{
-    HotContextCache, InsertTurn, PorqueMemoryStore, MemoryVectorIndex, PostgresMemoryStore,
+    HotContextCache, InsertTurn, MemoryVectorIndex, PorqueMemoryStore, PostgresMemoryStore,
     TurnStore, UpsertMemory, WarmPathBlobCache,
 };
 use crate::training::outbox::enqueue_training_row;
 use crate::PorqueError;
 
-use super::types::{
-    ConversationMode, CreateTurnRequest, SessionRecord, TurnRecord, TurnResponse,
-};
+use super::types::{ConversationMode, CreateTurnRequest, SessionRecord, TurnRecord, TurnResponse};
 
 const RECENT_TURN_LIMIT: i64 = 6;
 
@@ -178,8 +176,7 @@ impl TurnEngine {
             crate::graphiti::GraphContextDegraded::Error { detail } => Some(detail.clone()),
         };
 
-        let restructuring_domains =
-            active_restructuring_domains(self.memory_store.pool()).await?;
+        let restructuring_domains = active_restructuring_domains(self.memory_store.pool()).await?;
         let restructuring_md = restructuring_supplement_md(&retrieval, &restructuring_domains);
 
         let assembled = assemble_dynamic(PromptHarnessInput {

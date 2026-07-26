@@ -11,7 +11,7 @@ use crate::memory::{
     MemoryState, MemoryType, RetrievalLogEntry, RetrievalQuery, ScoredMemory, UserProfileVersion,
 };
 use crate::storage::{
-    HotContextCache, PorqueMemoryStore, MemoryVectorIndex, PostgresMemoryStore, WarmPathBlobCache,
+    HotContextCache, MemoryVectorIndex, PorqueMemoryStore, PostgresMemoryStore, WarmPathBlobCache,
 };
 use crate::PorqueMemoryError;
 

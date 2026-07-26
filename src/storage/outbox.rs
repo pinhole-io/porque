@@ -3,7 +3,7 @@
 use tracing::warn;
 
 use super::postgres::PostgresMemoryStore;
-use super::traits::{PorqueMemoryStore, MemoryVectorIndex};
+use super::traits::{MemoryVectorIndex, PorqueMemoryStore};
 
 pub async fn drain_memory_outbox(
     store: &PostgresMemoryStore,
