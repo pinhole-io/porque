@@ -24,6 +24,7 @@ fn main() {
         explicit_instruction: Some("Keep it under three paragraphs.".into()),
         graph_context_md: Some("### Graph context\n\n- **Project**: Uses Restate\n"),
         restructuring_md: None,
+        harness_md: None,
     });
 
     println!("system_prompt_hash={}", assembled.system_prompt_hash);

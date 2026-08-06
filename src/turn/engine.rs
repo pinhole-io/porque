@@ -179,6 +179,8 @@ impl TurnEngine {
         let restructuring_domains = active_restructuring_domains(self.memory_store.pool()).await?;
         let restructuring_md = restructuring_supplement_md(&retrieval, &restructuring_domains);
 
+        let harness_md = self.build_harness_prompt_section().await?;
+
         let assembled = assemble_dynamic(PromptHarnessInput {
             mode: mode_result.mode,
             retrieval: &retrieval,
@@ -187,6 +189,7 @@ impl TurnEngine {
             explicit_instruction,
             graph_context_md: Some(graph_context_md.as_str()).filter(|s| !s.is_empty()),
             restructuring_md: restructuring_md.as_deref(),
+            harness_md: Some(harness_md.as_str()).filter(|s| !s.is_empty()),
         });
 
         Ok(TurnContextPacket {
@@ -425,6 +428,8 @@ impl TurnEngine {
         let restructuring_domains = active_restructuring_domains(self.memory_store.pool()).await?;
         let restructuring_md = restructuring_supplement_md(&retrieval, &restructuring_domains);
 
+        let harness_md = self.build_harness_prompt_section().await?;
+
         let assembled = assemble(PromptHarnessInput {
             mode: mode_result.mode,
             retrieval: &retrieval,
@@ -433,6 +438,7 @@ impl TurnEngine {
             explicit_instruction: req.explicit_instruction.as_deref(),
             graph_context_md: Some(graph_context_md.as_str()).filter(|s| !s.is_empty()),
             restructuring_md: restructuring_md.as_deref(),
+            harness_md: Some(harness_md.as_str()).filter(|s| !s.is_empty()),
         });
 
         let history: Vec<ChatMessage> = recent
@@ -566,5 +572,61 @@ impl TurnEngine {
         )
         .await?;
         Ok(())
+    }
+
+    async fn build_harness_prompt_section(&self) -> Result<String, PorqueError> {
+        let pool = self.memory_store.pool();
+        let lessons = crate::consolidation::refine::list_active_lessons(pool, 12).await?;
+        let playbooks = crate::consolidation::refine::list_active_playbooks(pool).await?;
+        Ok(crate::consolidation::refine::format_harness_prompt_section(
+            &lessons, &playbooks, 3_000,
+        ))
+    }
+
+    /// Propose harness refinements from recent session turns (does not apply).
+    pub async fn refine_propose(
+        &self,
+        session_id: Uuid,
+        window: Option<i64>,
+    ) -> Result<crate::consolidation::RefineProposal, PorqueError> {
+        let llm = self.refine_llm()?;
+        crate::consolidation::refine::propose(
+            self.memory_store.pool(),
+            self.turn_store.clone(),
+            &llm,
+            session_id,
+            window,
+        )
+        .await
+    }
+
+    /// Apply a pending refine proposal (or the latest pending if `proposal_id` is None).
+    pub async fn refine_apply(
+        &self,
+        session_id: Uuid,
+        proposal_id: Option<Uuid>,
+    ) -> Result<crate::consolidation::RefineApplyResult, PorqueError> {
+        crate::consolidation::refine::apply_pending(
+            self.memory_store.as_ref(),
+            self.memory_store.pool(),
+            session_id,
+            proposal_id,
+        )
+        .await
+    }
+
+    pub async fn refine_undo(&self, session_id: Uuid) -> Result<Option<Uuid>, PorqueError> {
+        crate::consolidation::refine::undo(self.memory_store.pool(), session_id).await
+    }
+
+    pub async fn refine_status(
+        &self,
+        session_id: Uuid,
+    ) -> Result<crate::consolidation::RefineStatus, PorqueError> {
+        crate::consolidation::refine::status(self.memory_store.pool(), session_id).await
+    }
+
+    fn refine_llm(&self) -> Result<LlmClient, PorqueError> {
+        LlmClient::from_config(&self.config)
     }
 }

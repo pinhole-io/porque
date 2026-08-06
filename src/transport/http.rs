@@ -58,6 +58,18 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/v1/sessions/{session_id}/turns/{turn_id}/feedback",
             post(submit_feedback),
         )
+        .route(
+            "/v1/sessions/{session_id}/refine",
+            post(refine_propose).get(refine_status),
+        )
+        .route(
+            "/v1/sessions/{session_id}/refine/apply",
+            post(refine_apply),
+        )
+        .route(
+            "/v1/sessions/{session_id}/refine/undo",
+            post(refine_undo),
+        )
         .route("/v1/artifacts", post(create_artifact))
         .route("/v1/artifacts/{artifact_id}", get(get_artifact))
         .route("/v1/admin/consolidation/run", post(run_consolidation))
@@ -173,6 +185,59 @@ async fn apply_profile(
     let id =
         apply_profile_candidate(state.memory_store.as_ref(), &state.pool, candidate_id).await?;
     Ok(Json(serde_json::json!({ "profile_id": id })))
+}
+
+#[derive(Deserialize)]
+struct RefineProposeBody {
+    #[serde(default)]
+    window: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct RefineApplyBody {
+    #[serde(default)]
+    proposal_id: Option<Uuid>,
+}
+
+async fn refine_propose(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<Uuid>,
+    Json(body): Json<RefineProposeBody>,
+) -> Result<Json<crate::consolidation::RefineProposal>, AppError> {
+    Ok(Json(
+        state
+            .turn_engine
+            .refine_propose(session_id, body.window)
+            .await?,
+    ))
+}
+
+async fn refine_status(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<Uuid>,
+) -> Result<Json<crate::consolidation::RefineStatus>, AppError> {
+    Ok(Json(state.turn_engine.refine_status(session_id).await?))
+}
+
+async fn refine_apply(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<Uuid>,
+    Json(body): Json<RefineApplyBody>,
+) -> Result<Json<crate::consolidation::RefineApplyResult>, AppError> {
+    Ok(Json(
+        state
+            .turn_engine
+            .refine_apply(session_id, body.proposal_id)
+            .await?,
+    ))
+}
+
+async fn refine_undo(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let id = state.turn_engine.refine_undo(session_id).await?;
+    Ok(Json(serde_json::json!({ "undone_snapshot_id": id })))
 }
 
 struct AppError(PorqueError);
