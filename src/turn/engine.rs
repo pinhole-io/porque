@@ -13,7 +13,10 @@ use crate::graphiti::{
     format_graph_context_markdown, messages_for_turn, spawn_ingest, GraphContextSource,
 };
 use crate::llm::LlmClient;
-use crate::memory::{MemoryRetriever, MemoryType, RetrievalOutput, RetrievalQuery, RetrieveOpts};
+use crate::memory::{
+    distill_turn_with_fallback, DistilledFact, DistilledPattern, MemoryRetriever, MemoryType,
+    RetrievalOutput, RetrievalQuery, RetrieveOpts, TurnDistillation,
+};
 use crate::personality::{
     assemble, assemble_dynamic, detect_mode, restructuring_supplement_md, PromptHarnessInput,
 };
@@ -22,7 +25,7 @@ use crate::storage::{
     TurnStore, UpsertMemory, WarmPathBlobCache,
 };
 use crate::training::outbox::enqueue_training_row;
-use crate::PorqueError;
+use crate::{PorqueError, PorqueMemoryError};
 
 use super::types::{ConversationMode, CreateTurnRequest, SessionRecord, TurnRecord, TurnResponse};
 
@@ -262,7 +265,7 @@ impl TurnEngine {
             .update_turn_response(turn.id, response)
             .await?;
 
-        self.write_interaction_memory(&turn, response).await?;
+        self.distill_and_persist(&turn, response).await?;
 
         if self.config.graphiti_url.is_some() && self.config.graphiti_ingest_enabled {
             spawn_ingest(
@@ -501,7 +504,7 @@ impl TurnEngine {
             .update_turn_response(turn.id, &response)
             .await?;
 
-        self.write_interaction_memory(&turn, &response).await?;
+        self.distill_and_persist(&turn, &response).await?;
 
         if self.config.graphiti_url.is_some() && self.config.graphiti_ingest_enabled {
             spawn_ingest(
@@ -540,38 +543,159 @@ impl TurnEngine {
         })
     }
 
-    async fn write_interaction_memory(
+    async fn distill_and_persist(
         &self,
         turn: &TurnRecord,
         response: &str,
     ) -> Result<(), PorqueError> {
-        let summary = format!(
-            "Turn {}: user asked {:?}; assistant replied (truncated).",
-            turn.turn_number,
-            turn.input.chars().take(80).collect::<String>()
+        let distilled = distill_turn_with_fallback(self.llm.as_ref(), &turn.input, response).await;
+        self.persist_distilled_turn(turn, distilled).await
+    }
+
+    async fn persist_distilled_turn(
+        &self,
+        turn: &TurnRecord,
+        distilled: TurnDistillation,
+    ) -> Result<(), PorqueError> {
+        let label = format!(
+            "Turn {} summary",
+            turn.turn_number
         );
+        let interaction_payload = self
+            .embedding_payload(&distilled.summary)
+            .await
+            .unwrap_or_else(|_| serde_json::json!({}));
+
         PorqueMemoryStore::upsert_memory(
             self.memory_store.as_ref(),
             UpsertMemory {
                 id: None,
-                content: format!("User: {}\n\nAssistant: {}", turn.input, response),
-                summary: Some(summary),
+                content: distilled.summary.clone(),
+                summary: Some(label),
                 memory_type: MemoryType::Interaction,
                 valid_from: Some(turn.created_at),
                 valid_until: None,
-                confidence: 0.75,
-                importance: 0.55,
+                confidence: distilled.confidence,
+                importance: distilled.importance,
                 applies_when: None,
                 projects: vec![],
-                domain: None,
+                domain: distilled.domain.clone(),
                 supersedes_id: None,
+                source_turn_id: Some(turn.id),
                 state: "stable".into(),
-                qdrant_payload: serde_json::json!({}),
-                enqueue_index: false,
+                qdrant_payload: interaction_payload,
+                enqueue_index: true,
+            },
+        )
+        .await?;
+
+        for fact in &distilled.facts {
+            self.persist_distilled_fact(turn, fact).await?;
+        }
+
+        for pattern in &distilled.patterns {
+            self.persist_distilled_pattern(turn, pattern).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn persist_distilled_fact(
+        &self,
+        turn: &TurnRecord,
+        fact: &DistilledFact,
+    ) -> Result<(), PorqueError> {
+        let domain = fact
+            .domain
+            .clone()
+            .unwrap_or_else(|| "general".to_string());
+
+        if let Some(existing) = self
+            .memory_store
+            .find_matching_active_fact(&domain, &fact.content)
+            .await?
+        {
+            let _ = existing;
+            return Ok(());
+        }
+
+        let payload = self
+            .embedding_payload(&fact.content)
+            .await
+            .unwrap_or_else(|_| serde_json::json!({}));
+
+        PorqueMemoryStore::upsert_memory(
+            self.memory_store.as_ref(),
+            UpsertMemory {
+                id: None,
+                content: fact.content.clone(),
+                summary: fact.summary.clone(),
+                memory_type: MemoryType::Fact,
+                valid_from: Some(turn.created_at),
+                valid_until: None,
+                confidence: fact.confidence,
+                importance: fact.importance,
+                applies_when: None,
+                projects: vec![],
+                domain: Some(domain),
+                supersedes_id: None,
+                source_turn_id: Some(turn.id),
+                state: "stable".into(),
+                qdrant_payload: payload,
+                enqueue_index: true,
             },
         )
         .await?;
         Ok(())
+    }
+
+    async fn persist_distilled_pattern(
+        &self,
+        turn: &TurnRecord,
+        pattern: &DistilledPattern,
+    ) -> Result<(), PorqueError> {
+        let payload = self
+            .embedding_payload(&pattern.content)
+            .await
+            .unwrap_or_else(|_| serde_json::json!({}));
+
+        PorqueMemoryStore::upsert_memory(
+            self.memory_store.as_ref(),
+            UpsertMemory {
+                id: None,
+                content: pattern.content.clone(),
+                summary: pattern.summary.clone(),
+                memory_type: MemoryType::Pattern,
+                valid_from: Some(turn.created_at),
+                valid_until: None,
+                confidence: pattern.confidence,
+                importance: pattern.importance,
+                applies_when: Some(
+                    serde_json::to_value(&pattern.applies_when)
+                        .map_err(|e| PorqueError::Memory(PorqueMemoryError::SerdeJson(e)))?,
+                ),
+                projects: vec![],
+                domain: pattern.domain.clone(),
+                supersedes_id: None,
+                source_turn_id: Some(turn.id),
+                state: "stable".into(),
+                qdrant_payload: payload,
+                enqueue_index: true,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn embedding_payload(&self, text: &str) -> Result<serde_json::Value, PorqueError> {
+        let embedding = self
+            .embedder
+            .embed(text)
+            .await
+            .map_err(|e| PorqueError::Memory(PorqueMemoryError::InvalidState(e.to_string())))?;
+        Ok(serde_json::json!({
+            "embedding": embedding.iter().map(|v| *v as f64).collect::<Vec<_>>()
+        }))
     }
 
     async fn build_harness_prompt_section(&self) -> Result<String, PorqueError> {

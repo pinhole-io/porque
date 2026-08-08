@@ -137,6 +137,7 @@ pub async fn apply_pending(
                         projects: vec![],
                         domain: Some(HARNESS_DOMAIN.into()),
                         supersedes_id: None,
+                        source_turn_id: None,
                         state: "stable".into(),
                         qdrant_payload: serde_json::json!({
                             "harness_lesson_id": slug,

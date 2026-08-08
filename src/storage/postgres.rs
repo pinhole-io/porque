@@ -31,6 +31,7 @@ struct MemorySqlRow {
     pub projects: Vec<String>,
     pub domain: Option<String>,
     pub supersedes_id: Option<Uuid>,
+    pub source_turn_id: Option<Uuid>,
     pub retrieval_count: i32,
     pub last_reinforced: Option<DateTime<Utc>>,
     pub state: String,
@@ -63,6 +64,7 @@ impl MemorySqlRow {
             projects: self.projects,
             domain: self.domain,
             supersedes_id: self.supersedes_id,
+            source_turn_id: self.source_turn_id,
             retrieval_count: self.retrieval_count,
             last_reinforced: self.last_reinforced,
             state: st,
@@ -198,6 +200,29 @@ impl PostgresMemoryStore {
         &self.pool
     }
 
+    /// Active fact with the same domain and content (for dedupe / supersede).
+    pub async fn find_matching_active_fact(
+        &self,
+        domain: &str,
+        content: &str,
+    ) -> Result<Option<Uuid>, PorqueMemoryError> {
+        let id: Option<Uuid> = sqlx::query_scalar(
+            r#"SELECT id FROM memories
+               WHERE memory_type = 'fact'
+                 AND domain = $1
+                 AND content = $2
+                 AND state = 'stable'
+                 AND (valid_until IS NULL OR valid_until > NOW())
+               ORDER BY updated_at DESC
+               LIMIT 1"#,
+        )
+        .bind(domain)
+        .bind(content)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
     pub async fn ensure_outbox_upsert_in_tx<'e, E>(
         &self,
         e: E,
@@ -248,8 +273,8 @@ impl PorqueMemoryStore for PostgresMemoryStore {
             r#"INSERT INTO memories (
                      id, content, summary, memory_type, valid_from, valid_until,
                      confidence, importance, applies_when, projects, domain,
-                     supersedes_id, state, retrieval_count, last_reinforced, created_at, updated_at)
-                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, 0, NULL, NOW(), NOW())
+                     supersedes_id, source_turn_id, state, retrieval_count, last_reinforced, created_at, updated_at)
+                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14, 0, NULL, NOW(), NOW())
                  ON CONFLICT (id) DO UPDATE SET
                    content = EXCLUDED.content,
                    summary = EXCLUDED.summary,
@@ -262,6 +287,7 @@ impl PorqueMemoryStore for PostgresMemoryStore {
                    projects = EXCLUDED.projects,
                    domain = EXCLUDED.domain,
                    supersedes_id = EXCLUDED.supersedes_id,
+                   source_turn_id = EXCLUDED.source_turn_id,
                    state = EXCLUDED.state,
                    updated_at = NOW()"#,
         )
@@ -277,6 +303,7 @@ impl PorqueMemoryStore for PostgresMemoryStore {
         .bind(&mem.projects[..])
         .bind(mem.domain.as_deref())
         .bind(mem.supersedes_id)
+        .bind(mem.source_turn_id)
         .bind(&mem.state)
         .execute(&mut *tx)
         .await?;
@@ -330,7 +357,7 @@ impl PorqueMemoryStore for PostgresMemoryStore {
                          )
                          SELECT id, content, summary, memory_type, valid_from, valid_until,
                                 confidence, importance, applies_when, projects, domain,
-                                supersedes_id, retrieval_count, last_reinforced, state,
+                                supersedes_id, source_turn_id, retrieval_count, last_reinforced, state,
                                 created_at, updated_at
                            FROM cand
                           WHERE doc_ts @@ websearch_to_tsquery('simple', $2::text)

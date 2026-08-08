@@ -164,6 +164,7 @@ pub struct UpsertMemory {
     pub projects: Vec<String>,
     pub domain: Option<String>,
     pub supersedes_id: Option<Uuid>,
+    pub source_turn_id: Option<Uuid>,
     pub state: String,
     pub qdrant_payload: Value,
     pub enqueue_index: bool,

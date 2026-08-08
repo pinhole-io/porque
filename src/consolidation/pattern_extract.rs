@@ -3,7 +3,11 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::memory::{ContextCondition, MemoryType};
+#[cfg(feature = "server")]
+use crate::config::PorqueConfig;
+#[cfg(feature = "server")]
+use crate::llm::LlmClient;
+use crate::memory::{distill_window_patterns_with_fallback, MemoryType};
 use crate::storage::{InsertProfileVersion, PorqueMemoryStore, PostgresMemoryStore, UpsertMemory};
 use crate::PorqueMemoryError;
 
@@ -22,37 +26,49 @@ pub async fn extract_patterns_from_turns(
     .fetch_all(pool)
     .await?;
 
+    if rows.len() < 2 {
+        return Ok(Vec::new());
+    }
+
+    #[cfg(feature = "server")]
+    let llm = PorqueConfig::from_env()
+        .ok()
+        .and_then(|cfg| LlmClient::from_config(&cfg).ok());
+    #[cfg(not(feature = "server"))]
+    let llm = None;
+
+    let turn_pairs: Vec<(String, String)> = rows
+        .iter()
+        .map(|(_, input, response)| (input.clone(), response.clone()))
+        .collect();
+
+    #[cfg(feature = "server")]
+    let patterns = distill_window_patterns_with_fallback(llm.as_ref(), &turn_pairs).await;
+    #[cfg(not(feature = "server"))]
+    let patterns = distill_window_patterns_with_fallback(None, &turn_pairs).await;
+
+    if patterns.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let mut created = Vec::new();
-    for (_turn_id, input, response) in rows {
-        if input.len() < 20 {
-            continue;
-        }
-        let summary = format!(
-            "Pattern hint from turn: {}",
-            input.chars().take(60).collect::<String>()
-        );
-        let applies = ContextCondition {
-            modes: vec!["exploration".into()],
-            topic_keywords: vec![input.split_whitespace().next().unwrap_or("general").into()],
-            project_ids: vec![],
-            domains: vec![],
-            preference_group: Some("consolidation".into()),
-        };
+    for pattern in patterns {
         let id = PorqueMemoryStore::upsert_memory(
             store,
             UpsertMemory {
                 id: None,
-                content: format!("User: {input}\nAssistant: {response}"),
-                summary: Some(summary),
+                content: pattern.content,
+                summary: pattern.summary,
                 memory_type: MemoryType::Pattern,
                 valid_from: Some(chrono::Utc::now()),
                 valid_until: None,
-                confidence: 0.55,
-                importance: 0.45,
-                applies_when: Some(serde_json::to_value(applies)?),
+                confidence: pattern.confidence,
+                importance: pattern.importance,
+                applies_when: Some(serde_json::to_value(&pattern.applies_when)?),
                 projects: vec![],
-                domain: Some("general".into()),
+                domain: pattern.domain.or_else(|| Some("general".into())),
                 supersedes_id: None,
+                source_turn_id: None,
                 state: "stable".into(),
                 qdrant_payload: serde_json::json!({}),
                 enqueue_index: false,

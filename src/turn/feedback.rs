@@ -87,6 +87,7 @@ impl FeedbackHandler {
                 projects: vec![],
                 domain: req.domain.clone(),
                 supersedes_id: None,
+                source_turn_id: None,
                 state: "stable".into(),
                 qdrant_payload: serde_json::json!({}),
                 enqueue_index: false,

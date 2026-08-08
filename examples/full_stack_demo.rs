@@ -53,6 +53,7 @@ async fn seed_memory(state: &AppState) -> Result<(Uuid, Uuid), Box<dyn std::erro
             projects: vec!["full_stack_demo".into()],
             domain: Some("demo".into()),
             supersedes_id: None,
+                source_turn_id: None,
             state: "stable".into(),
             qdrant_payload: serde_json::json!({}),
             enqueue_index: false,
@@ -180,6 +181,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             domain: Some("demo".into()),
             metadata: serde_json::json!({ "turn_id": turn1.turn_id }),
             supersedes_id: None,
+                source_turn_id: None,
         })
         .await?;
     checklist.push("artifact");

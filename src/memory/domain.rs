@@ -112,7 +112,7 @@ fn default_weight() -> f32 {
 }
 
 /// Context condition attached to conditional preferences / patterns (`applies_when`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ContextCondition {
     #[serde(default)]
     pub modes: Vec<String>,
@@ -204,6 +204,7 @@ pub struct MemoryRecord {
     pub projects: Vec<String>,
     pub domain: Option<String>,
     pub supersedes_id: Option<Uuid>,
+    pub source_turn_id: Option<Uuid>,
     pub retrieval_count: i32,
     pub last_reinforced: Option<DateTime<Utc>>,
     pub state: MemoryState,
