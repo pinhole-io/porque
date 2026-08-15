@@ -557,10 +557,7 @@ impl TurnEngine {
         turn: &TurnRecord,
         distilled: TurnDistillation,
     ) -> Result<(), PorqueError> {
-        let label = format!(
-            "Turn {} summary",
-            turn.turn_number
-        );
+        let label = format!("Turn {} summary", turn.turn_number);
         let interaction_payload = self
             .embedding_payload(&distilled.summary)
             .await
@@ -605,10 +602,7 @@ impl TurnEngine {
         turn: &TurnRecord,
         fact: &DistilledFact,
     ) -> Result<(), PorqueError> {
-        let domain = fact
-            .domain
-            .clone()
-            .unwrap_or_else(|| "general".to_string());
+        let domain = fact.domain.clone().unwrap_or_else(|| "general".to_string());
 
         if let Some(existing) = self
             .memory_store

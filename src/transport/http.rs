@@ -62,14 +62,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/v1/sessions/{session_id}/refine",
             post(refine_propose).get(refine_status),
         )
-        .route(
-            "/v1/sessions/{session_id}/refine/apply",
-            post(refine_apply),
-        )
-        .route(
-            "/v1/sessions/{session_id}/refine/undo",
-            post(refine_undo),
-        )
+        .route("/v1/sessions/{session_id}/refine/apply", post(refine_apply))
+        .route("/v1/sessions/{session_id}/refine/undo", post(refine_undo))
         .route("/v1/artifacts", post(create_artifact))
         .route("/v1/artifacts/{artifact_id}", get(get_artifact))
         .route("/v1/admin/consolidation/run", post(run_consolidation))

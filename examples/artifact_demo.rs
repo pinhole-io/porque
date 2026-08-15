@@ -32,7 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             domain: Some("infra".into()),
             metadata: serde_json::json!({ "author": "demo" }),
             supersedes_id: None,
-                source_turn_id: None,
+            source_turn_id: None,
         })
         .await?;
     println!("created v{} id={}", v1.version, v1.id);
@@ -53,7 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             domain: Some("infra".into()),
             metadata: serde_json::json!({ "author": "demo", "revision": 2 }),
             supersedes_id: Some(v1.id),
-                source_turn_id: None,
+            source_turn_id: None,
         })
         .await?;
     println!("superseded with v{} id={}", v2.version, v2.id);

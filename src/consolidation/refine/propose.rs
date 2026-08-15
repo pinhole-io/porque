@@ -62,7 +62,10 @@ pub fn format_trajectory(turns: &[TurnRecord]) -> String {
             truncate(t.input.trim(), 1_200)
         ));
         if let Some(resp) = &t.response {
-            out.push_str(&format!("**Assistant:** {}\n", truncate(resp.trim(), 1_200)));
+            out.push_str(&format!(
+                "**Assistant:** {}\n",
+                truncate(resp.trim(), 1_200)
+            ));
         } else {
             out.push_str("**Assistant:** _(no response)_\n");
         }
@@ -137,74 +140,74 @@ fn parse_op(item: &Value) -> Option<super::delta::HarnessOp> {
         if obj.len() == 1 {
             let (key, body) = obj.iter().next()?;
             return match key.as_str() {
-                "upsert_lesson" => serde_json::from_value(body.clone())
-                    .ok()
-                    .map(|v: UpsertLessonBody| HarnessOp::UpsertLesson {
-                        id: v.id,
-                        text: v.text,
-                        evidence_turn_ids: v.evidence_turn_ids,
-                        confidence: v.confidence.unwrap_or(0.7),
-                        importance: v.importance.unwrap_or(0.65),
-                    }),
+                "upsert_lesson" => {
+                    serde_json::from_value(body.clone())
+                        .ok()
+                        .map(|v: UpsertLessonBody| HarnessOp::UpsertLesson {
+                            id: v.id,
+                            text: v.text,
+                            evidence_turn_ids: v.evidence_turn_ids,
+                            confidence: v.confidence.unwrap_or(0.7),
+                            importance: v.importance.unwrap_or(0.65),
+                        })
+                }
                 "delete_lesson" => body
                     .get("id")
                     .and_then(|v| v.as_str())
                     .map(|id| HarnessOp::DeleteLesson { id: id.into() }),
-                "create_skill" => serde_json::from_value(body.clone()).ok().map(
-                    |v: SkillBody| HarnessOp::CreateSkill {
+                "create_skill" => serde_json::from_value(body.clone())
+                    .ok()
+                    .map(|v: SkillBody| HarnessOp::CreateSkill {
                         id: v.id,
                         name: v.name,
                         description: v.description,
                         body: v.body.unwrap_or_default(),
-                    },
-                ),
-                "update_skill" => serde_json::from_value(body.clone()).ok().map(
-                    |v: SkillBody| HarnessOp::UpdateSkill {
+                    }),
+                "update_skill" => serde_json::from_value(body.clone())
+                    .ok()
+                    .map(|v: SkillBody| HarnessOp::UpdateSkill {
                         id: v.id,
                         name: v.name,
                         description: v.description,
                         body: v.body,
-                    },
-                ),
-                "create_rule" => serde_json::from_value(body.clone()).ok().map(
-                    |v: RuleBody| HarnessOp::CreateRule {
+                    }),
+                "create_rule" => serde_json::from_value(body.clone())
+                    .ok()
+                    .map(|v: RuleBody| HarnessOp::CreateRule {
                         id: v.id,
                         category: v.category,
                         description: v.description,
                         always_apply: v.always_apply.unwrap_or(false),
                         paths: v.paths.unwrap_or_default(),
                         body: v.body.unwrap_or_default(),
-                    },
-                ),
-                "update_rule" => serde_json::from_value(body.clone()).ok().map(
-                    |v: RuleBody| HarnessOp::UpdateRule {
+                    }),
+                "update_rule" => serde_json::from_value(body.clone())
+                    .ok()
+                    .map(|v: RuleBody| HarnessOp::UpdateRule {
                         id: v.id,
                         category: v.category,
                         description: v.description,
                         always_apply: v.always_apply,
                         paths: v.paths,
                         body: v.body,
-                    },
-                ),
-                "upsert_playbook" => serde_json::from_value(body.clone()).ok().map(
-                    |v: PlaybookBody| HarnessOp::UpsertPlaybook {
-                        name: v.name,
-                        when_to_use: v.when_to_use,
-                        prompt_template: v.prompt_template,
-                    },
-                ),
+                    }),
+                "upsert_playbook" => {
+                    serde_json::from_value(body.clone())
+                        .ok()
+                        .map(|v: PlaybookBody| HarnessOp::UpsertPlaybook {
+                            name: v.name,
+                            when_to_use: v.when_to_use,
+                            prompt_template: v.prompt_template,
+                        })
+                }
                 "delete_playbook" => body
                     .get("name")
                     .and_then(|v| v.as_str())
-                    .map(|name| HarnessOp::DeletePlaybook {
-                        name: name.into(),
-                    }),
+                    .map(|name| HarnessOp::DeletePlaybook { name: name.into() }),
                 "profile_note" => body
                     .get("note")
                     .and_then(|v| v.as_str())
-                    .map(|note| HarnessOp::ProfileNote {
-                        note: note.into(),
-                    }),
+                    .map(|note| HarnessOp::ProfileNote { note: note.into() }),
                 _ => None,
             };
         }
@@ -280,9 +283,7 @@ pub async fn propose(
 
     let trajectory = format_trajectory(&turns);
     let turn_ids: Vec<Uuid> = turns.iter().map(|t| t.id).collect();
-    let outcome = llm
-        .complete_turn(REFINER_SYSTEM, &[], &trajectory)
-        .await?;
+    let outcome = llm.complete_turn(REFINER_SYSTEM, &[], &trajectory).await?;
     let content = outcome.content.as_deref().unwrap_or("");
     let delta = parse_delta_json(content)?;
 
@@ -326,10 +327,7 @@ pub async fn propose(
     })
 }
 
-pub async fn get_proposal(
-    pool: &PgPool,
-    proposal_id: Uuid,
-) -> Result<RefineProposal, PorqueError> {
+pub async fn get_proposal(pool: &PgPool, proposal_id: Uuid) -> Result<RefineProposal, PorqueError> {
     #[derive(sqlx::FromRow)]
     struct Row {
         id: Uuid,

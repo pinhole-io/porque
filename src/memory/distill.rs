@@ -43,10 +43,7 @@ pub struct DistilledPattern {
 pub trait TurnDistiller: Send + Sync {
     async fn distill(&self, input: &str, response: &str) -> TurnDistillation;
 
-    async fn distill_window_patterns(
-        &self,
-        turns: &[(String, String)],
-    ) -> Vec<DistilledPattern> {
+    async fn distill_window_patterns(&self, turns: &[(String, String)]) -> Vec<DistilledPattern> {
         let _ = turns;
         Vec::new()
     }
@@ -101,10 +98,7 @@ impl TurnDistiller for FallbackDistiller {
         }
     }
 
-    async fn distill_window_patterns(
-        &self,
-        turns: &[(String, String)],
-    ) -> Vec<DistilledPattern> {
+    async fn distill_window_patterns(&self, turns: &[(String, String)]) -> Vec<DistilledPattern> {
         if turns.len() < 2 {
             return Vec::new();
         }
@@ -127,10 +121,7 @@ impl TurnDistiller for LlmDistiller {
         }
     }
 
-    async fn distill_window_patterns(
-        &self,
-        turns: &[(String, String)],
-    ) -> Vec<DistilledPattern> {
+    async fn distill_window_patterns(&self, turns: &[(String, String)]) -> Vec<DistilledPattern> {
         llm_distill_window_patterns(&self.llm, turns)
             .await
             .unwrap_or_default()
@@ -249,11 +240,7 @@ fn heuristic_distillation(input: &str, response: &str) -> TurnDistillation {
 }
 
 fn first_sentence_or_truncated(text: &str, max: usize) -> String {
-    let sentence = text
-        .split(['.', '!', '?'])
-        .next()
-        .unwrap_or(text)
-        .trim();
+    let sentence = text.split(['.', '!', '?']).next().unwrap_or(text).trim();
     truncate_chars(sentence, max)
 }
 
@@ -370,13 +357,12 @@ fn normalize_turn_distillation(raw: RawTurnDistillation) -> TurnDistillation {
         summary: raw.summary.trim().to_string(),
         importance: clamp_score(raw.importance),
         confidence: clamp_score(raw.confidence),
-        domain: raw.domain.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()),
+        domain: raw
+            .domain
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty()),
         facts: raw.facts.into_iter().filter_map(normalize_fact).collect(),
-        patterns: raw
-            .patterns
-            .into_iter()
-            .map(normalize_pattern)
-            .collect(),
+        patterns: raw.patterns.into_iter().map(normalize_pattern).collect(),
     }
 }
 
@@ -387,8 +373,14 @@ fn normalize_fact(raw: RawDistilledFact) -> Option<DistilledFact> {
     }
     Some(DistilledFact {
         content: content.to_string(),
-        summary: raw.summary.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-        domain: raw.domain.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()),
+        summary: raw
+            .summary
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        domain: raw
+            .domain
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty()),
         confidence: clamp_score(raw.confidence),
         importance: clamp_score(raw.importance),
     })
@@ -402,8 +394,14 @@ fn normalize_pattern(raw: RawDistilledPattern) -> DistilledPattern {
         } else {
             content.to_string()
         },
-        summary: raw.summary.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-        domain: raw.domain.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()),
+        summary: raw
+            .summary
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        domain: raw
+            .domain
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty()),
         confidence: clamp_score(raw.confidence),
         importance: clamp_score(raw.importance),
         applies_when: ContextCondition {
@@ -524,9 +522,7 @@ async fn llm_distill_window_patterns(
             truncate_chars(response, 400),
         ));
     }
-    let outcome = llm
-        .complete_turn(WINDOW_PATTERN_SYSTEM, &[], &body)
-        .await?;
+    let outcome = llm.complete_turn(WINDOW_PATTERN_SYSTEM, &[], &body).await?;
     let content = outcome.content.unwrap_or_default();
     parse_window_patterns_json(&content).map_err(|e| PorqueError::Llm(e.to_string()))
 }
@@ -568,7 +564,11 @@ mod tests {
     fn heuristic_never_uses_transcript_format() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let distiller = HeuristicDistiller;
-        let out = rt.block_on(async { distiller.distill("How does memory work?", "It stores summaries.").await });
+        let out = rt.block_on(async {
+            distiller
+                .distill("How does memory work?", "It stores summaries.")
+                .await
+        });
         assert!(!is_transcript_like(&out.summary));
         assert!(out.importance > 0.0);
         assert!(out.confidence > 0.0);

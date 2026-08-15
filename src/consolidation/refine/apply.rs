@@ -56,13 +56,11 @@ pub async fn apply_pending(
 ) -> Result<RefineApplyResult, PorqueError> {
     let proposal = match proposal_id {
         Some(id) => get_proposal(pool, id).await?,
-        None => latest_pending(pool, session_id)
-            .await?
-            .ok_or_else(|| {
-                PorqueError::Memory(crate::PorqueMemoryError::NotFound(
-                    "no pending refine proposal".into(),
-                ))
-            })?,
+        None => latest_pending(pool, session_id).await?.ok_or_else(|| {
+            PorqueError::Memory(crate::PorqueMemoryError::NotFound(
+                "no pending refine proposal".into(),
+            ))
+        })?,
     };
 
     if proposal.session_id != session_id {
@@ -101,9 +99,7 @@ pub async fn apply_pending(
                 confidence,
                 importance,
             } => {
-                let slug = id
-                    .clone()
-                    .unwrap_or_else(|| slug_from_text(text));
+                let slug = id.clone().unwrap_or_else(|| slug_from_text(text));
                 if let Some(existing) = find_lesson_by_slug(pool, &slug).await? {
                     sqlx::query(
                         "UPDATE memories SET valid_until = NOW(), updated_at = NOW() WHERE id = $1",
@@ -131,9 +127,7 @@ pub async fn apply_pending(
                         valid_until: None,
                         confidence: *confidence,
                         importance: *importance,
-                        applies_when: Some(
-                            serde_json::to_value(&applies).map_err(super::mem_err)?,
-                        ),
+                        applies_when: Some(serde_json::to_value(&applies).map_err(super::mem_err)?),
                         projects: vec![],
                         domain: Some(HARNESS_DOMAIN.into()),
                         supersedes_id: None,
@@ -566,7 +560,9 @@ pub fn format_harness_prompt_section(
     if body.chars().count() > max_chars {
         body = format!(
             "{}…",
-            body.chars().take(max_chars.saturating_sub(1)).collect::<String>()
+            body.chars()
+                .take(max_chars.saturating_sub(1))
+                .collect::<String>()
         );
     }
     body

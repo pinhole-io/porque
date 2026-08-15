@@ -27,7 +27,7 @@ fn pattern(content: &str, modes: Vec<&str>) -> ScoredMemory {
             projects: vec![],
             domain: Some("style".into()),
             supersedes_id: None,
-                source_turn_id: None,
+            source_turn_id: None,
             retrieval_count: 0,
             last_reinforced: None,
             state: MemoryState::Stable,
