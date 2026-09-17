@@ -12,13 +12,14 @@ use crate::embedder::PorqueEmbedder;
 use crate::graphiti::{
     format_graph_context_markdown, messages_for_turn, spawn_ingest, GraphContextSource,
 };
-use crate::llm::LlmClient;
+use crate::llm::{JevClient, LlmClient};
 use crate::memory::{
-    distill_turn_with_fallback, DistilledFact, DistilledPattern, MemoryRetriever, MemoryType,
-    RetrievalOutput, RetrievalQuery, RetrieveOpts, TurnDistillation,
+    distill_should_persist, distill_turn_with_fallback, DistilledFact, DistilledPattern,
+    MemoryRetriever, MemoryType, RetrievalOutput, RetrievalQuery, RetrieveOpts, TurnDistillation,
 };
 use crate::personality::{
-    assemble, assemble_dynamic, detect_mode, restructuring_supplement_md, PromptHarnessInput,
+    assemble, assemble_dynamic, detect_mode_with_jev, restructuring_supplement_md,
+    PromptHarnessInput,
 };
 use crate::storage::{
     HotContextCache, InsertTurn, MemoryVectorIndex, PorqueMemoryStore, PostgresMemoryStore,
@@ -55,6 +56,7 @@ pub struct TurnEngine {
     warm_cache: Option<Arc<dyn WarmPathBlobCache>>,
     embedder: Arc<dyn PorqueEmbedder>,
     llm: Option<LlmClient>,
+    jev: Option<JevClient>,
     graph_context: Arc<dyn GraphContextSource>,
 }
 
@@ -71,6 +73,7 @@ impl TurnEngine {
         llm: Option<LlmClient>,
         graph_context: Arc<dyn GraphContextSource>,
     ) -> Self {
+        let jev = JevClient::from_config(&config);
         Self {
             config,
             turn_store,
@@ -80,6 +83,7 @@ impl TurnEngine {
             warm_cache,
             embedder,
             llm,
+            jev,
             graph_context,
         }
     }
@@ -138,9 +142,12 @@ impl TurnEngine {
     ) -> Result<TurnContextPacket, PorqueError> {
         self.turn_store.get_session(session_id).await?;
 
-        let mode_result = detect_mode(input, modality);
         let retrieval_query_id = Uuid::new_v4();
-        let query_vector = self.embedder.embed(input).await?;
+        let (mode_result, query_vector) = tokio::join!(
+            detect_mode_with_jev(input, modality, self.jev.as_ref()),
+            self.embedder.embed(input)
+        );
+        let query_vector = query_vector?;
         let query = RetrievalQuery {
             query_vector,
             embedding_source_text: input.to_string(),
@@ -297,7 +304,7 @@ impl TurnEngine {
     }
 
     fn build_retriever(&self) -> MemoryRetriever {
-        if let Some(warm) = &self.warm_cache {
+        let retriever = if let Some(warm) = &self.warm_cache {
             MemoryRetriever::with_warm(
                 self.memory_store.clone(),
                 self.vector_index.clone(),
@@ -310,7 +317,8 @@ impl TurnEngine {
                 self.vector_index.clone(),
                 self.hot_cache.clone(),
             )
-        }
+        };
+        retriever.with_jev(self.jev.clone())
     }
 
     async fn fetch_recent_turns(&self, session_id: Uuid) -> Result<Vec<TurnRecord>, PorqueError> {
@@ -353,10 +361,12 @@ impl TurnEngine {
 
         self.turn_store.get_session(session_id).await?;
 
-        let mode_result = detect_mode(&req.input, &req.modality);
         let retrieval_query_id = Uuid::new_v4();
-
-        let query_vector = self.embedder.embed(&req.input).await?;
+        let (mode_result, query_vector) = tokio::join!(
+            detect_mode_with_jev(&req.input, &req.modality, self.jev.as_ref()),
+            self.embedder.embed(&req.input)
+        );
+        let query_vector = query_vector?;
         let query = RetrievalQuery {
             query_vector,
             embedding_source_text: req.input.clone(),
@@ -385,20 +395,7 @@ impl TurnEngine {
             ..RetrieveOpts::default()
         };
 
-        let retriever = if let Some(warm) = &self.warm_cache {
-            MemoryRetriever::with_warm(
-                self.memory_store.clone(),
-                self.vector_index.clone(),
-                self.hot_cache.clone(),
-                warm.clone(),
-            )
-        } else {
-            MemoryRetriever::new(
-                self.memory_store.clone(),
-                self.vector_index.clone(),
-                self.hot_cache.clone(),
-            )
-        };
+        let retriever = self.build_retriever();
 
         let mut recent = self
             .turn_store
@@ -548,6 +545,10 @@ impl TurnEngine {
         turn: &TurnRecord,
         response: &str,
     ) -> Result<(), PorqueError> {
+        if !distill_should_persist(self.jev.as_ref(), &turn.input, response).await {
+            tracing::info!(turn_id = %turn.id, "distill: skipped persist");
+            return Ok(());
+        }
         let distilled = distill_turn_with_fallback(self.llm.as_ref(), &turn.input, response).await;
         self.persist_distilled_turn(turn, distilled).await
     }

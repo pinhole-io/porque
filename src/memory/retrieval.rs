@@ -93,6 +93,8 @@ pub struct MemoryRetriever {
     pub vector: Arc<dyn MemoryVectorIndex + Send + Sync>,
     pub hints: Arc<dyn HotContextCache + Send + Sync>,
     pub warm: Option<Arc<dyn WarmPathBlobCache + Send + Sync>>,
+    #[cfg(feature = "server")]
+    pub jev: Option<crate::llm::JevClient>,
 }
 
 impl MemoryRetriever {
@@ -106,7 +108,16 @@ impl MemoryRetriever {
             vector,
             hints,
             warm: None,
+            #[cfg(feature = "server")]
+            jev: None,
         }
+    }
+
+    #[cfg(feature = "server")]
+    #[must_use]
+    pub fn with_jev(mut self, jev: Option<crate::llm::JevClient>) -> Self {
+        self.jev = jev;
+        self
     }
 
     pub fn with_warm(
@@ -120,6 +131,8 @@ impl MemoryRetriever {
             vector,
             hints,
             warm: Some(warm),
+            #[cfg(feature = "server")]
+            jev: None,
         }
     }
 
@@ -229,6 +242,8 @@ impl MemoryRetriever {
 
         let vocal = derive_explicit_voice(query);
 
+        let applies_overrides = self.pattern_applies_overrides(query, &memories).await;
+
         let (filtered_scored, mut logs) = filter_and_precursor_logs(
             query,
             &memories,
@@ -238,15 +253,17 @@ impl MemoryRetriever {
             session_id,
             &superseded,
             !opts.include_non_stable_memories,
+            &applies_overrides,
         )?;
 
-        let merged = reconcile_pattern_preferences(
+        let merged = reconcile_pattern_preferences_inner(
             query,
             vocal,
             filtered_scored,
             retrieval_query_id,
             session_id,
             &mut logs,
+            &applies_overrides,
         )?;
 
         let contradiction_ids: Vec<Uuid> = merged.iter().map(|s| s.memory.id).collect();
@@ -255,12 +272,17 @@ impl MemoryRetriever {
             .fetch_active_contradictions_touching_any(&contradiction_ids)
             .await?;
 
-        let merged = apply_active_contradiction_resolution(
+        let jev_winners = self
+            .contradiction_jev_winners(query, &merged, &active_contradictions)
+            .await;
+
+        let merged = apply_contradiction_resolution(
             merged,
             &active_contradictions,
             retrieval_query_id,
             session_id,
             &mut logs,
+            &jev_winners,
         );
 
         let budgeted = prioritize_within_budget(&merged, opts.max_budget_items);
@@ -289,6 +311,33 @@ impl MemoryRetriever {
             },
             logs.clone(),
         ))
+    }
+
+    async fn pattern_applies_overrides(
+        &self,
+        query: &RetrievalQuery,
+        memories: &[MemoryRecord],
+    ) -> HashMap<Uuid, f32> {
+        #[cfg(feature = "server")]
+        if let Some(jev) = &self.jev {
+            return judge_pattern_applies(jev, query, memories).await;
+        }
+        let _ = (query, memories);
+        HashMap::new()
+    }
+
+    async fn contradiction_jev_winners(
+        &self,
+        query: &RetrievalQuery,
+        scored: &[ScoredMemory],
+        contradictions: &[ContradictionRecord],
+    ) -> HashMap<Uuid, Uuid> {
+        #[cfg(feature = "server")]
+        if let Some(jev) = &self.jev {
+            return judge_contradiction_winners(jev, query, scored, contradictions).await;
+        }
+        let _ = (query, scored, contradictions);
+        HashMap::new()
     }
 
     async fn resolve_profile_snapshot(
@@ -422,11 +471,32 @@ pub fn pick_contradiction_winner_pair<'a>(
 /// Drop the losing side for each active contradiction when both memories are still present;
 /// log single-sided tension when only one side remains.
 pub fn apply_active_contradiction_resolution(
+    scored: Vec<ScoredMemory>,
+    contradictions: &[ContradictionRecord],
+    retrieval_query_id: Uuid,
+    session_id: Option<Uuid>,
+    logs: &mut Vec<RetrievalLogEntry>,
+) -> Vec<ScoredMemory> {
+    apply_contradiction_resolution(
+        scored,
+        contradictions,
+        retrieval_query_id,
+        session_id,
+        logs,
+        &HashMap::new(),
+    )
+}
+
+/// `jev_winners` maps contradiction id → winning memory id. Missing keys use
+/// [`pick_contradiction_winner_pair`].
+#[allow(clippy::too_many_arguments)]
+fn apply_contradiction_resolution(
     mut scored: Vec<ScoredMemory>,
     contradictions: &[ContradictionRecord],
     retrieval_query_id: Uuid,
     session_id: Option<Uuid>,
     logs: &mut Vec<RetrievalLogEntry>,
+    jev_winners: &HashMap<Uuid, Uuid>,
 ) -> Vec<ScoredMemory> {
     let mut c_sorted = contradictions.to_vec();
     c_sorted.sort_by_key(|c| c.id);
@@ -444,9 +514,14 @@ pub fn apply_active_contradiction_resolution(
                     .iter()
                     .find(|s| s.memory.id == c.memory_b_id)
                     .expect("memory_b in list");
-                let (winner, loser) = pick_contradiction_winner_pair(a, b);
-                let loser_id = loser.memory.id;
-                let winner_id = winner.memory.id;
+                let (winner_id, loser_id, source) = match jev_winners.get(&c.id).copied() {
+                    Some(id) if id == a.memory.id => (a.memory.id, b.memory.id, "jev"),
+                    Some(id) if id == b.memory.id => (b.memory.id, a.memory.id, "jev"),
+                    _ => {
+                        let (winner, loser) = pick_contradiction_winner_pair(a, b);
+                        (winner.memory.id, loser.memory.id, "relevance")
+                    }
+                };
                 scored.retain(|s| s.memory.id != loser_id);
                 logs.push(RetrievalLogEntry {
                     retrieval_query_id,
@@ -458,6 +533,7 @@ pub fn apply_active_contradiction_resolution(
                         "winner_memory_id": winner_id,
                         "loser_memory_id": loser_id,
                         "domain": c.domain,
+                        "source": source,
                     }),
                 });
             }
@@ -482,6 +558,154 @@ pub fn apply_active_contradiction_resolution(
     }
     scored.sort_by(|a, b| a.memory.id.cmp(&b.memory.id));
     scored
+}
+
+fn memory_line(memory: &MemoryRecord) -> String {
+    let summary = memory
+        .summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(memory.content.as_str());
+    #[cfg(feature = "server")]
+    {
+        crate::llm::clip_state(summary, 160)
+    }
+    #[cfg(not(feature = "server"))]
+    {
+        summary.chars().take(160).collect()
+    }
+}
+
+#[cfg(feature = "server")]
+async fn judge_pattern_applies(
+    jev: &crate::llm::JevClient,
+    query: &RetrievalQuery,
+    memories: &[MemoryRecord],
+) -> HashMap<Uuid, f32> {
+    use superglue::systemone::{Noul, Questions, SystemOneRequest};
+
+    let patterns: Vec<&MemoryRecord> = memories
+        .iter()
+        .filter(|m| matches!(m.memory_type, MemoryType::Pattern) && m.applies_when.is_some())
+        .collect();
+    if patterns.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut questions = Questions::new();
+    let mut pattern_json = Vec::new();
+    for memory in &patterns {
+        let key = format!("pattern:{}", memory.id);
+        questions.insert(
+            key,
+            Noul::new("Does this stored pattern apply to the current turn?").criteria(
+                "The turn matches the pattern's modes, topics, projects, or domain.",
+                "The turn is outside the pattern's applies_when context.",
+            ),
+        );
+        pattern_json.push(serde_json::json!({
+            "id": memory.id,
+            "summary": memory_line(memory),
+            "applies_when": memory.applies_when,
+        }));
+    }
+    let state = serde_json::json!({
+        "query": crate::llm::clip_state(&query.embedding_source_text, 400),
+        "mode": query.mode,
+        "projects": query.active_projects,
+        "explicit_instruction": query.explicit_instruction.as_deref().map(|s| crate::llm::clip_state(s, 160)),
+        "patterns": pattern_json,
+    });
+    tracing::info!(
+        model = %jev.model(),
+        patterns = patterns.len(),
+        "retrieval: pattern applies started"
+    );
+    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
+    let Some(response) = jev.evaluate(request).await else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for memory in patterns {
+        let key = format!("pattern:{}", memory.id);
+        if let Some(noul) = response.answer(&key).and_then(|a| a.noul()) {
+            out.insert(memory.id, noul as f32);
+        }
+    }
+    tracing::info!(scored = out.len(), "retrieval: pattern applies finished");
+    out
+}
+
+#[cfg(feature = "server")]
+async fn judge_contradiction_winners(
+    jev: &crate::llm::JevClient,
+    query: &RetrievalQuery,
+    scored: &[ScoredMemory],
+    contradictions: &[ContradictionRecord],
+) -> HashMap<Uuid, Uuid> {
+    use superglue::systemone::{choice_if_confident, Choice, Questions, SystemOneRequest};
+
+    let mut pairs = Vec::new();
+    for c in contradictions {
+        let a = scored.iter().find(|s| s.memory.id == c.memory_a_id);
+        let b = scored.iter().find(|s| s.memory.id == c.memory_b_id);
+        if let (Some(a), Some(b)) = (a, b) {
+            pairs.push((c, a, b));
+        }
+    }
+    if pairs.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut questions = Questions::new();
+    let mut pair_json = Vec::new();
+    for (c, a, b) in &pairs {
+        let key = format!("contradiction:{}", c.id);
+        questions.insert(
+            key,
+            Choice::new("Which memory should win this contradiction for the current turn?")
+                .option(a.memory.id.to_string(), memory_line(&a.memory))
+                .option(b.memory.id.to_string(), memory_line(&b.memory)),
+        );
+        pair_json.push(serde_json::json!({
+            "contradiction_id": c.id,
+            "domain": c.domain,
+            "a": { "id": a.memory.id, "summary": memory_line(&a.memory) },
+            "b": { "id": b.memory.id, "summary": memory_line(&b.memory) },
+        }));
+    }
+    let state = serde_json::json!({
+        "query": crate::llm::clip_state(&query.embedding_source_text, 400),
+        "mode": query.mode,
+        "pairs": pair_json,
+    });
+    tracing::info!(
+        model = %jev.model(),
+        pairs = pairs.len(),
+        "retrieval: contradiction started"
+    );
+    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
+    let Some(response) = jev.evaluate(request).await else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for (c, a, b) in pairs {
+        let key = format!("contradiction:{}", c.id);
+        let Some(answer) = response.answer(&key) else {
+            continue;
+        };
+        let Some(choice) = choice_if_confident(answer, crate::llm::CHOICE_MIN_CONFIDENCE) else {
+            continue;
+        };
+        let Ok(winner) = Uuid::parse_str(choice) else {
+            continue;
+        };
+        if winner == a.memory.id || winner == b.memory.id {
+            out.insert(c.id, winner);
+        }
+    }
+    tracing::info!(winners = out.len(), "retrieval: contradiction finished");
+    out
 }
 
 fn decay_from_rank(rank: usize) -> f32 {
@@ -527,12 +751,26 @@ fn aligns_explicit_voice(voice: &ExplicitVoice, sm: &ScoredMemory) -> bool {
     }
 }
 
+const PATTERN_MATCH_CUTOFF: f32 = 0.12;
+const PATTERN_NOUL_CUTOFF: f32 = 0.5;
+
 fn applies_score(memory: &MemoryRecord, query: &RetrievalQuery) -> f32 {
     memory
         .applies_when
         .as_ref()
         .map(|c| c.match_score(query))
         .unwrap_or(1.0_f32)
+}
+
+fn applies_score_with_overrides(
+    memory: &MemoryRecord,
+    query: &RetrievalQuery,
+    overrides: &HashMap<Uuid, f32>,
+) -> f32 {
+    overrides
+        .get(&memory.id)
+        .copied()
+        .unwrap_or_else(|| applies_score(memory, query))
 }
 
 pub fn lexical_overlap(question: &str, memory_blob: &str) -> f32 {
@@ -609,6 +847,7 @@ fn relevance_combine(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn filter_and_precursor_logs(
     query: &RetrievalQuery,
     memories: &[MemoryRecord],
@@ -618,6 +857,7 @@ fn filter_and_precursor_logs(
     session_id: Option<Uuid>,
     superseded: &HashSet<Uuid>,
     hide_non_stable: bool,
+    applies_overrides: &HashMap<Uuid, f32>,
 ) -> Result<(Vec<ScoredMemory>, Vec<RetrievalLogEntry>), PorqueMemoryError> {
     let anchor = query.temporal_anchor;
 
@@ -720,14 +960,23 @@ fn filter_and_precursor_logs(
                 }
             }
             MemoryType::Pattern => {
-                let ctx = applies_score(memory, query);
-                if ctx < 0.12 && memory.applies_when.is_some() {
+                let jev = applies_overrides.contains_key(&memory.id);
+                let ctx = applies_score_with_overrides(memory, query, applies_overrides);
+                let cutoff = if jev {
+                    PATTERN_NOUL_CUTOFF
+                } else {
+                    PATTERN_MATCH_CUTOFF
+                };
+                if ctx < cutoff && (jev || memory.applies_when.is_some()) {
                     logs.push(RetrievalLogEntry {
                         retrieval_query_id,
                         session_id,
                         memory_id: Some(memory.id),
                         action: "filtered_pattern_context".into(),
-                        scores_json: serde_json::json!({"match": ctx}),
+                        scores_json: serde_json::json!({
+                            "match": ctx,
+                            "source": if jev { "jev" } else { "match_score" },
+                        }),
                     });
                     continue;
                 }
@@ -742,7 +991,7 @@ fn filter_and_precursor_logs(
             .unwrap_or_else(|| lex * 0.55_f32);
         semantic = semantic.clamp(0.0, 1.0);
 
-        let applies = applies_score(memory, query);
+        let applies = applies_score_with_overrides(memory, query, applies_overrides);
         let rel = relevance_combine(
             &memory.memory_type,
             semantic,
@@ -783,6 +1032,7 @@ fn pattern_rank_cmp(
     b: &ScoredMemory,
     explicit: Option<&ExplicitVoice>,
     query: &RetrievalQuery,
+    applies_overrides: &HashMap<Uuid, f32>,
 ) -> std::cmp::Ordering {
     let boost = |sm: &ScoredMemory| {
         explicit
@@ -792,8 +1042,12 @@ fn pattern_rank_cmp(
     boost(b)
         .cmp(&boost(a))
         .then_with(|| {
-            applies_score(&b.memory, query)
-                .partial_cmp(&applies_score(&a.memory, query))
+            applies_score_with_overrides(&b.memory, query, applies_overrides)
+                .partial_cmp(&applies_score_with_overrides(
+                    &a.memory,
+                    query,
+                    applies_overrides,
+                ))
                 .unwrap()
         })
         .then_with(|| b.relevance.partial_cmp(&a.relevance).unwrap())
@@ -808,6 +1062,27 @@ pub fn reconcile_pattern_preferences(
     retrieval_query_id: Uuid,
     session_id: Option<Uuid>,
     logs: &mut Vec<RetrievalLogEntry>,
+) -> Result<Vec<ScoredMemory>, PorqueMemoryError> {
+    reconcile_pattern_preferences_inner(
+        query,
+        prior_explicit_voice,
+        ranked,
+        retrieval_query_id,
+        session_id,
+        logs,
+        &HashMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_pattern_preferences_inner(
+    query: &RetrievalQuery,
+    prior_explicit_voice: Option<ExplicitVoice>,
+    ranked: Vec<ScoredMemory>,
+    retrieval_query_id: Uuid,
+    session_id: Option<Uuid>,
+    logs: &mut Vec<RetrievalLogEntry>,
+    applies_overrides: &HashMap<Uuid, f32>,
 ) -> Result<Vec<ScoredMemory>, PorqueMemoryError> {
     let explicit = derive_explicit_voice(query).or(prior_explicit_voice);
 
@@ -831,7 +1106,7 @@ pub fn reconcile_pattern_preferences(
 
     let mut winners = Vec::<ScoredMemory>::new();
     for (key, mut cluster) in keyed {
-        cluster.sort_by(|a, b| pattern_rank_cmp(a, b, explicit.as_ref(), query));
+        cluster.sort_by(|a, b| pattern_rank_cmp(a, b, explicit.as_ref(), query, applies_overrides));
 
         let best = cluster.first().cloned().unwrap();
 
@@ -1091,6 +1366,7 @@ mod tests {
             None,
             &superseded,
             false,
+            &HashMap::new(),
         )
         .unwrap();
         assert!(_out.is_empty());
@@ -1113,6 +1389,7 @@ mod tests {
             None,
             &HashSet::new(),
             true,
+            &HashMap::new(),
         )
         .unwrap();
         assert!(out_hide.is_empty());
@@ -1126,6 +1403,7 @@ mod tests {
             None,
             &HashSet::new(),
             false,
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(out_show.len(), 1);
@@ -1239,6 +1517,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn filter_drops_pattern_when_jev_noul_low() {
+        let id = Uuid::new_v4();
+        let mut memory = stub_memory(id, MemoryType::Pattern, MemoryState::Stable);
+        memory.applies_when = Some(crate::memory::ContextCondition {
+            modes: vec!["execution".into()],
+            topic_keywords: vec!["deploy".into()],
+            ..crate::memory::ContextCondition::default()
+        });
+        let qr = stub_retrieval_query();
+        let mut overrides = HashMap::new();
+        overrides.insert(id, 0.2);
+        let (out, logs) = filter_and_precursor_logs(
+            &qr,
+            &[memory],
+            &HashMap::new(),
+            None,
+            Uuid::new_v4(),
+            None,
+            &HashSet::new(),
+            false,
+            &overrides,
+        )
+        .unwrap();
+        assert!(out.is_empty());
+        assert!(logs.iter().any(|l| l.action == "filtered_pattern_context"));
+    }
+
+    #[test]
+    fn apply_uses_jev_winner_over_relevance() {
+        let qa = stub_memory(Uuid::new_v4(), MemoryType::Fact, MemoryState::Stable);
+        let qb = stub_memory(Uuid::new_v4(), MemoryType::Fact, MemoryState::Stable);
+        let sm_a = ScoredMemory {
+            memory: qa.clone(),
+            similarity: 0.5,
+            relevance: 0.99,
+        };
+        let sm_b = ScoredMemory {
+            memory: qb.clone(),
+            similarity: 0.5,
+            relevance: 0.1,
+        };
+        let c = ContradictionRecord {
+            id: Uuid::new_v4(),
+            memory_a_id: qa.id,
+            memory_b_id: qb.id,
+            domain: "test".into(),
+            state: "active".into(),
+            resolution: None,
+            detected_at: Utc::now(),
+            resolved_at: None,
+        };
+        let mut winners = HashMap::new();
+        winners.insert(c.id, qb.id);
+        let mut logs = vec![];
+        let merged = apply_contradiction_resolution(
+            vec![sm_a, sm_b],
+            &[c],
+            Uuid::new_v4(),
+            None,
+            &mut logs,
+            &winners,
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].memory.id, qb.id);
+        assert_eq!(logs[0].scores_json["source"], "jev");
+    }
+
     fn stub_memory(id: Uuid, memory_type: MemoryType, state: MemoryState) -> MemoryRecord {
         MemoryRecord {
             id,
@@ -1259,6 +1605,266 @@ mod tests {
             state,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    mod jev {
+        use super::*;
+        use crate::llm::jev::test_client_for;
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn noul_answers(pairs: &[(&str, f64)]) -> serde_json::Value {
+            let mut answers = serde_json::Map::new();
+            for (key, noul) in pairs {
+                answers.insert((*key).to_string(), json!({ "type": "noul", "noul": noul }));
+            }
+            json!({
+                "model": "jev-latest",
+                "answers": answers,
+                "usage": { "input_tokens": 4, "output_tokens": 1 }
+            })
+        }
+
+        fn choice_answers(pairs: &[(&str, &str, f64)]) -> serde_json::Value {
+            let mut answers = serde_json::Map::new();
+            for (key, choice, confidence) in pairs {
+                answers.insert(
+                    (*key).to_string(),
+                    json!({
+                        "type": "choice",
+                        "choice": choice,
+                        "probabilities": {},
+                        "confidence": confidence
+                    }),
+                );
+            }
+            json!({
+                "model": "jev-latest",
+                "answers": answers,
+                "usage": { "input_tokens": 4, "output_tokens": 1 }
+            })
+        }
+
+        #[tokio::test]
+        async fn pattern_noul_below_cutoff_drops() {
+            let id = Uuid::new_v4();
+            let mut memory = stub_memory(id, MemoryType::Pattern, MemoryState::Stable);
+            memory.applies_when = Some(crate::memory::ContextCondition {
+                modes: vec!["execution".into()],
+                ..crate::memory::ContextCondition::default()
+            });
+            let server = MockServer::start().await;
+            let key = format!("pattern:{id}");
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(noul_answers(&[(&key, 0.1)])),
+                )
+                .mount(&server)
+                .await;
+            let jev = test_client_for(&server.uri());
+            let scores =
+                judge_pattern_applies(&jev, &stub_retrieval_query(), &[memory.clone()]).await;
+            assert_eq!(scores.get(&id).copied().unwrap(), 0.1);
+            let (out, _) = filter_and_precursor_logs(
+                &stub_retrieval_query(),
+                &[memory],
+                &HashMap::new(),
+                None,
+                Uuid::new_v4(),
+                None,
+                &HashSet::new(),
+                false,
+                &scores,
+            )
+            .unwrap();
+            assert!(out.is_empty());
+        }
+
+        #[tokio::test]
+        async fn pattern_judge_failure_keeps_match_score() {
+            let id = Uuid::new_v4();
+            let mut memory = stub_memory(id, MemoryType::Pattern, MemoryState::Stable);
+            memory.applies_when = Some(crate::memory::ContextCondition {
+                modes: vec!["execution".into()],
+                topic_keywords: vec!["deploy".into()],
+                ..crate::memory::ContextCondition::default()
+            });
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+                    "error": { "message": "upstream exploded" }
+                })))
+                .mount(&server)
+                .await;
+            let jev = test_client_for(&server.uri());
+            let mut query = stub_retrieval_query();
+            query.mode = Some("execution".into());
+            query.embedding_source_text = "deploy the fix".into();
+            let scores = judge_pattern_applies(&jev, &query, &[memory.clone()]).await;
+            assert!(scores.is_empty());
+            let (out, _) = filter_and_precursor_logs(
+                &query,
+                &[memory],
+                &HashMap::new(),
+                None,
+                Uuid::new_v4(),
+                None,
+                &HashSet::new(),
+                false,
+                &scores,
+            )
+            .unwrap();
+            assert_eq!(out.len(), 1);
+        }
+
+        #[tokio::test]
+        async fn contradiction_choice_selects_id() {
+            let qa = stub_memory(Uuid::new_v4(), MemoryType::Fact, MemoryState::Stable);
+            let qb = stub_memory(Uuid::new_v4(), MemoryType::Fact, MemoryState::Stable);
+            let sm_a = ScoredMemory {
+                memory: qa.clone(),
+                similarity: 0.5,
+                relevance: 0.99,
+            };
+            let sm_b = ScoredMemory {
+                memory: qb.clone(),
+                similarity: 0.5,
+                relevance: 0.1,
+            };
+            let c = ContradictionRecord {
+                id: Uuid::new_v4(),
+                memory_a_id: qa.id,
+                memory_b_id: qb.id,
+                domain: "test".into(),
+                state: "active".into(),
+                resolution: None,
+                detected_at: Utc::now(),
+                resolved_at: None,
+            };
+            let server = MockServer::start().await;
+            let key = format!("contradiction:{}", c.id);
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(choice_answers(&[(
+                    &key,
+                    &qb.id.to_string(),
+                    0.9,
+                )])))
+                .mount(&server)
+                .await;
+            let jev = test_client_for(&server.uri());
+            let winners =
+                judge_contradiction_winners(&jev, &stub_retrieval_query(), &[sm_a, sm_b], &[c])
+                    .await;
+            assert_eq!(winners.values().next().copied(), Some(qb.id));
+        }
+
+        #[tokio::test]
+        async fn contradiction_low_confidence_uses_relevance() {
+            let qa = stub_memory(Uuid::new_v4(), MemoryType::Fact, MemoryState::Stable);
+            let qb = stub_memory(Uuid::new_v4(), MemoryType::Fact, MemoryState::Stable);
+            let sm_a = ScoredMemory {
+                memory: qa.clone(),
+                similarity: 0.5,
+                relevance: 0.99,
+            };
+            let sm_b = ScoredMemory {
+                memory: qb.clone(),
+                similarity: 0.5,
+                relevance: 0.1,
+            };
+            let c = ContradictionRecord {
+                id: Uuid::new_v4(),
+                memory_a_id: qa.id,
+                memory_b_id: qb.id,
+                domain: "test".into(),
+                state: "active".into(),
+                resolution: None,
+                detected_at: Utc::now(),
+                resolved_at: None,
+            };
+            let server = MockServer::start().await;
+            let key = format!("contradiction:{}", c.id);
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(choice_answers(&[(
+                    &key,
+                    &qb.id.to_string(),
+                    0.2,
+                )])))
+                .mount(&server)
+                .await;
+            let jev = test_client_for(&server.uri());
+            let winners = judge_contradiction_winners(
+                &jev,
+                &stub_retrieval_query(),
+                &[sm_a.clone(), sm_b.clone()],
+                &[c.clone()],
+            )
+            .await;
+            assert!(winners.is_empty());
+            let mut logs = vec![];
+            let merged = apply_contradiction_resolution(
+                vec![sm_a, sm_b],
+                &[c],
+                Uuid::new_v4(),
+                None,
+                &mut logs,
+                &winners,
+            );
+            assert_eq!(merged[0].memory.id, qa.id);
+            assert_eq!(logs[0].scores_json["source"], "relevance");
+        }
+
+        #[tokio::test]
+        async fn contradiction_timeout_uses_relevance() {
+            let qa = stub_memory(Uuid::new_v4(), MemoryType::Fact, MemoryState::Stable);
+            let qb = stub_memory(Uuid::new_v4(), MemoryType::Fact, MemoryState::Stable);
+            let sm_a = ScoredMemory {
+                memory: qa.clone(),
+                similarity: 0.5,
+                relevance: 0.99,
+            };
+            let sm_b = ScoredMemory {
+                memory: qb.clone(),
+                similarity: 0.5,
+                relevance: 0.1,
+            };
+            let c = ContradictionRecord {
+                id: Uuid::new_v4(),
+                memory_a_id: qa.id,
+                memory_b_id: qb.id,
+                domain: "test".into(),
+                state: "active".into(),
+                resolution: None,
+                detected_at: Utc::now(),
+                resolved_at: None,
+            };
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(choice_answers(&[(
+                            "contradiction:x",
+                            &qb.id.to_string(),
+                            0.9,
+                        )]))
+                        .set_delay(Duration::from_secs(2)),
+                )
+                .mount(&server)
+                .await;
+            let jev = test_client_for(&server.uri()).with_timeout(Duration::from_millis(40));
+            let winners =
+                judge_contradiction_winners(&jev, &stub_retrieval_query(), &[sm_a, sm_b], &[c])
+                    .await;
+            assert!(winners.is_empty());
         }
     }
 }

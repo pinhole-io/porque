@@ -25,6 +25,19 @@ impl ConversationMode {
             Self::Voice => "voice",
         }
     }
+
+    /// Parse a Jev choice or stored mode string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "exploration" => Some(Self::Exploration),
+            "execution" => Some(Self::Execution),
+            "decision" => Some(Self::Decision),
+            "urgent" => Some(Self::Urgent),
+            "voice" => Some(Self::Voice),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

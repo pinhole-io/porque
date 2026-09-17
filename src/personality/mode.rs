@@ -1,6 +1,8 @@
 //! Rule-based mode detection with logged features.
 
+use crate::llm::{JevClient, CHOICE_MIN_CONFIDENCE};
 use crate::turn::types::{ConversationMode, ModeResult};
+use superglue::systemone::{choice_if_confident, Choice, Questions, SystemOneRequest};
 
 /// Detect conversational mode from user input before retrieval.
 #[must_use]
@@ -106,9 +108,58 @@ pub fn detect_mode(input: &str, modality: &str) -> ModeResult {
     }
 }
 
+/// Detect mode with Jev. Voice modality never calls Jev.
+pub async fn detect_mode_with_jev(
+    input: &str,
+    modality: &str,
+    jev: Option<&JevClient>,
+) -> ModeResult {
+    if modality.eq_ignore_ascii_case("voice") {
+        return detect_mode(input, modality);
+    }
+    let Some(jev) = jev else {
+        return detect_mode(input, modality);
+    };
+    match classify_mode_jev(jev, input).await {
+        Some(result) => result,
+        None => detect_mode(input, modality),
+    }
+}
+
+async fn classify_mode_jev(jev: &JevClient, input: &str) -> Option<ModeResult> {
+    let mut questions = Questions::new();
+    questions.insert(
+        "mode",
+        Choice::new("Classify the conversational mode of this user turn.")
+            .option("voice", "Spoken or dictated; short spoken phrasing.")
+            .option("urgent", "Time-sensitive. Needs action now.")
+            .option("decision", "The user is choosing between options.")
+            .option("execution", "A concrete task to run, fix, or implement.")
+            .option("exploration", "Open design, architecture, or speculation."),
+    );
+    tracing::info!(model = %jev.model(), "mode: typesafe started");
+    let request = SystemOneRequest::new(input.to_string(), questions).with_model(jev.model());
+    let response = jev.evaluate(request).await?;
+    let answer = response.answer("mode")?;
+    let choice = choice_if_confident(answer, CHOICE_MIN_CONFIDENCE)?;
+    let mode = ConversationMode::parse(choice)?;
+    let confidence = answer.confidence().unwrap_or(0.0);
+    tracing::info!(mode = mode.as_str(), confidence, "mode: typesafe finished");
+    Some(ModeResult {
+        mode,
+        confidence,
+        features: vec!["jev:choice".into()],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::jev::test_client_for;
+    use serde_json::json;
+    use std::time::Duration;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn detects_decision_mode() {
@@ -126,5 +177,81 @@ mod tests {
     fn detects_urgent_mode() {
         let r = detect_mode("Fix this ASAP", "text");
         assert_eq!(r.mode, ConversationMode::Urgent);
+    }
+
+    fn choice_body(choice: &str, confidence: f64) -> serde_json::Value {
+        json!({
+            "model": "jev-latest",
+            "answers": {
+                "mode": {
+                    "type": "choice",
+                    "choice": choice,
+                    "probabilities": {},
+                    "confidence": confidence
+                }
+            },
+            "usage": { "input_tokens": 4, "output_tokens": 1 }
+        })
+    }
+
+    #[tokio::test]
+    async fn jev_confident_choice_maps_mode() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(choice_body("urgent", 0.9)))
+            .mount(&server)
+            .await;
+        let jev = test_client_for(&server.uri());
+        let result = detect_mode_with_jev("ship it tonight", "text", Some(&jev)).await;
+        assert_eq!(result.mode, ConversationMode::Urgent);
+        assert_eq!(result.features, vec!["jev:choice".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn jev_low_confidence_uses_keyword_path() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(choice_body("urgent", 0.2)))
+            .mount(&server)
+            .await;
+        let jev = test_client_for(&server.uri());
+        let result =
+            detect_mode_with_jev("Should I use Postgres or SQLite?", "text", Some(&jev)).await;
+        assert_eq!(result.mode, ConversationMode::Decision);
+        assert!(result.features.contains(&"decision_language".to_string()));
+    }
+
+    #[tokio::test]
+    async fn jev_timeout_uses_keyword_path() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(choice_body("urgent", 0.9))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .mount(&server)
+            .await;
+        let jev = test_client_for(&server.uri()).with_timeout(Duration::from_millis(40));
+        let result =
+            detect_mode_with_jev("Should I use Postgres or SQLite?", "text", Some(&jev)).await;
+        assert_eq!(result.mode, ConversationMode::Decision);
+    }
+
+    #[tokio::test]
+    async fn voice_modality_never_calls_jev() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(choice_body("urgent", 0.9)))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let jev = test_client_for(&server.uri());
+        let result = detect_mode_with_jev("hello", "voice", Some(&jev)).await;
+        assert_eq!(result.mode, ConversationMode::Voice);
     }
 }

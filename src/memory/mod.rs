@@ -5,7 +5,7 @@ pub mod reinforcement;
 pub mod retrieval;
 
 pub use distill::{
-    build_turn_distiller, clamp_score, distill_turn_with_fallback,
+    build_turn_distiller, clamp_score, distill_should_persist, distill_turn_with_fallback,
     distill_window_patterns_with_fallback, is_transcript_like, parse_turn_distillation_json,
     parse_window_patterns_json, DistilledFact, DistilledPattern, HeuristicDistiller,
     TurnDistillation, TurnDistiller,

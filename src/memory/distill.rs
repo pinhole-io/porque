@@ -215,6 +215,52 @@ fn is_valid_distillation(d: &TurnDistillation) -> bool {
     !d.summary.trim().is_empty() && !is_transcript_like(&d.summary)
 }
 
+/// Return false only when Jev is confident this turn is not worth storing.
+#[cfg(feature = "server")]
+pub async fn distill_should_persist(
+    jev: Option<&crate::llm::JevClient>,
+    input: &str,
+    response: &str,
+) -> bool {
+    use crate::llm::clip_state;
+    use superglue::systemone::{Noul, Questions, SystemOneRequest};
+
+    let Some(jev) = jev else {
+        return true;
+    };
+    let mut questions = Questions::new();
+    questions.insert(
+        "worth_storing",
+        Noul::new("Is this completed turn worth storing as long-term memory?").criteria(
+            "The turn adds a durable fact, preference, decision, or pattern.",
+            "The turn is greeting, noise, or already captured with no new content.",
+        ),
+    );
+    let state = format!(
+        "User: {}\nAssistant: {}",
+        clip_state(input, 800),
+        clip_state(response, 800)
+    );
+    tracing::info!(model = %jev.model(), "distill: worth-store started");
+    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
+    match jev.evaluate(request).await {
+        Some(response) => {
+            let skip = response
+                .answer("worth_storing")
+                .and_then(|answer| answer.noul())
+                .is_some_and(|noul| noul < crate::llm::NOUL_YES);
+            tracing::info!(skip, "distill: worth-store finished");
+            !skip
+        }
+        None => true,
+    }
+}
+
+#[cfg(not(feature = "server"))]
+pub async fn distill_should_persist(_jev: Option<()>, _input: &str, _response: &str) -> bool {
+    true
+}
+
 fn heuristic_distillation(input: &str, response: &str) -> TurnDistillation {
     let input_trim = input.trim();
     let response_trim = response.trim();
@@ -580,5 +626,65 @@ mod tests {
         let patterns = super::parse_window_patterns_json(raw).unwrap();
         assert_eq!(patterns.len(), 1);
         assert_eq!(patterns[0].applies_when.modes, vec!["exploration"]);
+    }
+
+    #[cfg(feature = "server")]
+    mod jev {
+        use super::*;
+        use crate::llm::jev::test_client_for;
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn noul_body(noul: f64) -> serde_json::Value {
+            json!({
+                "model": "jev-latest",
+                "answers": { "worth_storing": { "type": "noul", "noul": noul } },
+                "usage": { "input_tokens": 4, "output_tokens": 1 }
+            })
+        }
+
+        #[tokio::test]
+        async fn confident_no_skips_persist() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(noul_body(0.1)))
+                .mount(&server)
+                .await;
+            let jev = test_client_for(&server.uri());
+            assert!(!distill_should_persist(Some(&jev), "hi", "hello").await);
+        }
+
+        #[tokio::test]
+        async fn failure_still_persists() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+                    "error": { "message": "upstream exploded" }
+                })))
+                .mount(&server)
+                .await;
+            let jev = test_client_for(&server.uri());
+            assert!(distill_should_persist(Some(&jev), "remember this", "ok").await);
+        }
+
+        #[tokio::test]
+        async fn timeout_still_persists() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(noul_body(0.1))
+                        .set_delay(Duration::from_secs(2)),
+                )
+                .mount(&server)
+                .await;
+            let jev = test_client_for(&server.uri()).with_timeout(Duration::from_millis(40));
+            assert!(distill_should_persist(Some(&jev), "remember this", "ok").await);
+        }
     }
 }

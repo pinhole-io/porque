@@ -29,6 +29,10 @@ pub struct PorqueConfig {
     pub graphiti_ingest_enabled: bool,
     pub graphiti_read_timeout_ms: u64,
     pub graphiti_ingest_timeout_ms: u64,
+    pub typesafe_api_key: Option<String>,
+    pub typesafe_base_url: Option<String>,
+    /// Empty means Jev is off. Default `typesafe:jev-latest` when a TypeSafe key exists.
+    pub jev_model: String,
 }
 
 #[derive(Debug, Error)]
@@ -71,6 +75,20 @@ impl PorqueConfig {
         let graphiti_url = env::var("PORQUE_GRAPHITI_URL")
             .ok()
             .filter(|s| !s.trim().is_empty());
+
+        let typesafe_api_key = env::var("TYPESAFE_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let typesafe_base_url = env::var("TYPESAFE_BASE_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        let jev_model = env::var("PORQUE_JEV_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "typesafe:jev-latest".into());
 
         Ok(Self {
             database_url,
@@ -117,6 +135,9 @@ impl PorqueConfig {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(15_000),
+            typesafe_api_key,
+            typesafe_base_url,
+            jev_model,
         })
     }
 }
