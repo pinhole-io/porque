@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use superglue::http::{ClientConfig, HttpClient};
-use superglue::providers::{parse_model_ref, ProviderCredentials, ProviderId};
+use superglue::providers::{parse_model_ref, ProviderCredentials, ProviderId, RateLimitRegistry};
 use superglue::systemone::{system_one, SystemOneRequest, SystemOneResponse};
 
 use crate::config::PorqueConfig;
@@ -63,7 +63,11 @@ impl JevClient {
         if credentials.key_for(ProviderId::TypeSafe).is_err() {
             return None;
         }
-        let http = HttpClient::new(ClientConfig::default()).ok()?;
+        let http = HttpClient::new(ClientConfig {
+            rate_limit_registry: Some(RateLimitRegistry::shared()),
+            ..ClientConfig::default()
+        })
+        .ok()?;
         Some(Self {
             http,
             credentials,
@@ -172,6 +176,23 @@ mod tests {
 
         config.jev_model = "openai:gpt-4o-mini".into();
         assert!(JevClient::from_config(&config).is_none());
+    }
+
+    #[test]
+    fn from_config_shares_typesafe_rate_limit() {
+        use std::sync::Arc;
+
+        let mut config = empty_config();
+        config.jev_model = "typesafe:jev-latest".into();
+        config.typesafe_api_key = Some("ts-test".into());
+        let client = JevClient::from_config(&config).expect("jev");
+        let registry = client
+            .http
+            .config
+            .rate_limit_registry
+            .as_ref()
+            .expect("registry");
+        assert!(Arc::ptr_eq(registry, &RateLimitRegistry::shared()));
     }
 
     #[test]
