@@ -131,7 +131,6 @@ async fn classify_mode_jev(jev: &JevClient, input: &str) -> Option<ModeResult> {
     questions.insert(
         "mode",
         Choice::new("Classify the conversational mode of this user turn.")
-            .option("voice", "Spoken or dictated; short spoken phrasing.")
             .option("urgent", "Time-sensitive. Needs action now.")
             .option("decision", "The user is choosing between options.")
             .option("execution", "A concrete task to run, fix, or implement.")
@@ -142,6 +141,10 @@ async fn classify_mode_jev(jev: &JevClient, input: &str) -> Option<ModeResult> {
     let response = jev.evaluate(request).await?;
     let answer = response.answer("mode")?;
     let choice = choice_if_confident(answer, CHOICE_MIN_CONFIDENCE)?;
+    // Voice is modality, not a text-turn class. An off-menu answer has no dispatch.
+    if choice == ConversationMode::Voice.as_str() {
+        return None;
+    }
     let mode = ConversationMode::parse(choice)?;
     let confidence = answer.confidence().unwrap_or(0.0);
     tracing::info!(mode = mode.as_str(), confidence, "mode: typesafe finished");
@@ -239,6 +242,25 @@ mod tests {
         let result =
             detect_mode_with_jev("Should I use Postgres or SQLite?", "text", Some(&jev)).await;
         assert_eq!(result.mode, ConversationMode::Decision);
+    }
+
+    #[tokio::test]
+    async fn jev_voice_choice_falls_back_to_keyword_path() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(choice_body("voice", 0.88)))
+            .mount(&server)
+            .await;
+        let jev = test_client_for(&server.uri());
+        let result = detect_mode_with_jev(
+            "My name is Nick. I work at a stealth startup.",
+            "text",
+            Some(&jev),
+        )
+        .await;
+        assert_ne!(result.mode, ConversationMode::Voice);
+        assert!(result.features.iter().any(|f| f != "jev:choice"));
     }
 
     #[tokio::test]
