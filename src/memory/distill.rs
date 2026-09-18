@@ -261,6 +261,100 @@ pub async fn distill_should_persist(_jev: Option<()>, _input: &str, _response: &
     true
 }
 
+/// Facts Jev is confident are durable. Empty set means keep all (Jev off or failed).
+#[cfg(feature = "server")]
+pub async fn facts_should_persist(
+    jev: Option<&crate::llm::JevClient>,
+    facts: &[DistilledFact],
+) -> Option<Vec<bool>> {
+    use crate::llm::clip_state;
+    use superglue::systemone::{Noul, Questions, SystemOneRequest};
+
+    let jev = jev?;
+    if facts.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut questions = Questions::new();
+    let mut fact_json = Vec::new();
+    for (i, fact) in facts.iter().enumerate() {
+        let key = format!("fact:{i}");
+        questions.insert(
+            key,
+            Noul::new("Is this a durable fact worth storing?").criteria(
+                "A lasting preference, decision, identity, or world fact.",
+                "Noise, greeting, or turn-only chatter.",
+            ),
+        );
+        fact_json.push(serde_json::json!({
+            "i": i,
+            "content": clip_state(&fact.content, 240),
+            "domain": fact.domain,
+        }));
+    }
+    let request = SystemOneRequest::new(serde_json::json!({ "facts": fact_json }), questions)
+        .with_model(jev.model());
+    tracing::info!(model = %jev.model(), facts = facts.len(), "distill: facts started");
+    let response = jev.evaluate(request).await?;
+    let mut keep = Vec::with_capacity(facts.len());
+    for i in 0..facts.len() {
+        let key = format!("fact:{i}");
+        let noul = response.answer(&key).and_then(|a| a.noul());
+        keep.push(noul.is_none_or(|n| n >= crate::llm::NOUL_YES));
+    }
+    tracing::info!("distill: facts finished");
+    Some(keep)
+}
+
+#[cfg(not(feature = "server"))]
+pub async fn facts_should_persist(_jev: Option<()>, facts: &[DistilledFact]) -> Option<Vec<bool>> {
+    let _ = facts;
+    None
+}
+
+/// True when Jev is confident `fact` restates `existing`.
+#[cfg(feature = "server")]
+pub async fn fact_is_near_duplicate(
+    jev: Option<&crate::llm::JevClient>,
+    fact: &DistilledFact,
+    existing_content: &str,
+) -> bool {
+    use crate::llm::clip_state;
+    use superglue::systemone::{Noul, Questions, SystemOneRequest};
+
+    let Some(jev) = jev else {
+        return false;
+    };
+    let mut questions = Questions::new();
+    questions.insert(
+        "same",
+        Noul::new("Is the new fact the same as the stored fact, only reworded?").criteria(
+            "Same claim. Skip insert.",
+            "New or updated information. Store it.",
+        ),
+    );
+    let state = serde_json::json!({
+        "new": clip_state(&fact.content, 240),
+        "existing": clip_state(existing_content, 240),
+    });
+    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
+    match jev.evaluate(request).await {
+        Some(response) => response
+            .answer("same")
+            .and_then(|a| a.noul())
+            .is_some_and(|noul| noul >= crate::llm::NOUL_YES),
+        None => false,
+    }
+}
+
+#[cfg(not(feature = "server"))]
+pub async fn fact_is_near_duplicate(
+    _jev: Option<()>,
+    _fact: &DistilledFact,
+    _existing: &str,
+) -> bool {
+    false
+}
+
 fn heuristic_distillation(input: &str, response: &str) -> TurnDistillation {
     let input_trim = input.trim();
     let response_trim = response.trim();
@@ -685,6 +779,89 @@ mod tests {
                 .await;
             let jev = test_client_for(&server.uri()).with_timeout(Duration::from_millis(40));
             assert!(distill_should_persist(Some(&jev), "remember this", "ok").await);
+        }
+
+        fn fact(content: &str) -> DistilledFact {
+            DistilledFact {
+                content: content.into(),
+                summary: None,
+                domain: Some("general".into()),
+                confidence: 0.8,
+                importance: 0.7,
+            }
+        }
+
+        fn fact_noul_body(pairs: &[(&str, f64)]) -> serde_json::Value {
+            let mut answers = serde_json::Map::new();
+            for (key, noul) in pairs {
+                answers.insert((*key).to_string(), json!({ "type": "noul", "noul": noul }));
+            }
+            json!({
+                "model": "jev-latest",
+                "answers": answers,
+                "usage": { "input_tokens": 4, "output_tokens": 1 }
+            })
+        }
+
+        #[tokio::test]
+        async fn fact_noul_skips_noise() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(fact_noul_body(&[("fact:0", 0.1), ("fact:1", 0.9)])),
+                )
+                .mount(&server)
+                .await;
+            let jev = test_client_for(&server.uri());
+            let keep = facts_should_persist(Some(&jev), &[fact("hi"), fact("uses rust")]).await;
+            assert_eq!(keep, Some(vec![false, true]));
+        }
+
+        #[tokio::test]
+        async fn fact_noul_failure_keeps_all() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+                    "error": { "message": "upstream exploded" }
+                })))
+                .mount(&server)
+                .await;
+            let jev = test_client_for(&server.uri());
+            let keep = facts_should_persist(Some(&jev), &[fact("uses rust")]).await;
+            assert!(keep.is_none());
+        }
+
+        #[tokio::test]
+        async fn near_duplicate_confident_yes_skips() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "model": "jev-latest",
+                    "answers": { "same": { "type": "noul", "noul": 0.9 } },
+                    "usage": { "input_tokens": 4, "output_tokens": 1 }
+                })))
+                .mount(&server)
+                .await;
+            let jev = test_client_for(&server.uri());
+            assert!(fact_is_near_duplicate(Some(&jev), &fact("prefers rust"), "likes rust").await);
+        }
+
+        #[tokio::test]
+        async fn near_duplicate_failure_inserts() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+                    "error": { "message": "upstream exploded" }
+                })))
+                .mount(&server)
+                .await;
+            let jev = test_client_for(&server.uri());
+            assert!(!fact_is_near_duplicate(Some(&jev), &fact("prefers rust"), "likes rust").await);
         }
     }
 }

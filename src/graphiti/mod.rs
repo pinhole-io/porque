@@ -73,7 +73,32 @@ pub fn spawn_ingest(
     assistant_response: String,
     timestamp: DateTime<Utc>,
 ) {
+    maybe_spawn_ingest(
+        client,
+        group_id,
+        turn_id,
+        user_input,
+        assistant_response,
+        timestamp,
+        None,
+    );
+}
+
+/// Ingest after an optional Jev gate. Timeout or error still ingests.
+pub fn maybe_spawn_ingest(
+    client: Arc<dyn GraphContextSource>,
+    group_id: String,
+    turn_id: Uuid,
+    user_input: String,
+    assistant_response: String,
+    timestamp: DateTime<Utc>,
+    jev: Option<crate::llm::JevClient>,
+) {
     tokio::spawn(async move {
+        if !graphiti_should_ingest(jev.as_ref(), &user_input, &assistant_response).await {
+            tracing::info!(%turn_id, "graphiti: ingest skipped");
+            return;
+        }
         client
             .ingest_turn(
                 &group_id,
@@ -84,4 +109,90 @@ pub fn spawn_ingest(
             )
             .await;
     });
+}
+
+#[cfg(feature = "server")]
+async fn graphiti_should_ingest(
+    jev: Option<&crate::llm::JevClient>,
+    input: &str,
+    response: &str,
+) -> bool {
+    use crate::llm::clip_state;
+    use superglue::systemone::{Noul, Questions, SystemOneRequest};
+
+    let Some(jev) = jev else {
+        return true;
+    };
+    let mut questions = Questions::new();
+    questions.insert(
+        "ingest",
+        Noul::new("Does this turn add entities or relations worth graph ingest?").criteria(
+            "Named people, projects, decisions, or lasting relations.",
+            "Greeting, noise, or no new graph entities.",
+        ),
+    );
+    let state = format!(
+        "User: {}\nAssistant: {}",
+        clip_state(input, 400),
+        clip_state(response, 400)
+    );
+    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
+    match jev.evaluate(request).await {
+        Some(response) => response
+            .answer("ingest")
+            .and_then(|a| a.noul())
+            .is_none_or(|noul| noul >= crate::llm::NOUL_YES),
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::jev::test_client_for;
+    use serde_json::json;
+    use std::time::Duration;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn noul_body(noul: f64) -> serde_json::Value {
+        json!({
+            "model": "jev-latest",
+            "answers": { "ingest": { "type": "noul", "noul": noul } },
+            "usage": { "input_tokens": 4, "output_tokens": 1 }
+        })
+    }
+
+    #[tokio::test]
+    async fn missing_jev_ingests() {
+        assert!(graphiti_should_ingest(None, "hi", "hello").await);
+    }
+
+    #[tokio::test]
+    async fn confident_no_skips() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(noul_body(0.1)))
+            .mount(&server)
+            .await;
+        let jev = test_client_for(&server.uri());
+        assert!(!graphiti_should_ingest(Some(&jev), "hi", "hello").await);
+    }
+
+    #[tokio::test]
+    async fn timeout_ingests() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(noul_body(0.1))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .mount(&server)
+            .await;
+        let jev = test_client_for(&server.uri()).with_timeout(Duration::from_millis(40));
+        assert!(graphiti_should_ingest(Some(&jev), "ship Project X", "ok").await);
+    }
 }

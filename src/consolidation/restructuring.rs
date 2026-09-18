@@ -13,6 +13,87 @@ pub async fn active_restructuring_domains(pool: &PgPool) -> Result<Vec<String>, 
     Ok(rows)
 }
 
+fn threshold_domain_state(correction_rate: f64, contradiction_density: f64) -> &'static str {
+    if correction_rate > 0.25 || contradiction_density > 0.15 {
+        "restructuring"
+    } else if correction_rate > 0.1 {
+        "contested"
+    } else {
+        "stable"
+    }
+}
+
+fn in_gray_band(correction_rate: f64, contradiction_density: f64) -> bool {
+    let near_correction =
+        (0.08..0.12).contains(&correction_rate) || (0.22..0.28).contains(&correction_rate);
+    let near_density = (0.12..0.18).contains(&contradiction_density);
+    near_correction || near_density
+}
+
+#[cfg(feature = "server")]
+async fn domain_state_label(correction_rate: f64, contradiction_density: f64) -> &'static str {
+    use crate::llm::JevClient;
+    use superglue::providers::{ProviderCredentials, ProviderId};
+
+    let threshold = threshold_domain_state(correction_rate, contradiction_density);
+    if !in_gray_band(correction_rate, contradiction_density) {
+        return threshold;
+    }
+    let creds = ProviderCredentials::from_env();
+    if !creds.has_key(ProviderId::TypeSafe) {
+        return threshold;
+    }
+    let Some(jev) = JevClient::from_parts(creds, "typesafe:jev-latest") else {
+        return threshold;
+    };
+    domain_state_from_jev(&jev, correction_rate, contradiction_density, threshold).await
+}
+
+#[cfg(feature = "server")]
+async fn domain_state_from_jev(
+    jev: &crate::llm::JevClient,
+    correction_rate: f64,
+    contradiction_density: f64,
+    threshold: &'static str,
+) -> &'static str {
+    use superglue::systemone::{choice_if_confident, Choice, Questions, SystemOneRequest};
+
+    let mut questions = Questions::new();
+    questions.insert(
+        "state",
+        Choice::new("What is the memory-domain health label?")
+            .option("stable", "Rates are noise. Domain is stable.")
+            .option(
+                "contested",
+                "User corrections or contradictions are rising.",
+            )
+            .option("restructuring", "The domain needs a rewrite."),
+    );
+    let state = serde_json::json!({
+        "correction_rate": correction_rate,
+        "contradiction_density": contradiction_density,
+        "threshold_label": threshold,
+    });
+    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
+    let Some(response) = jev.evaluate(request).await else {
+        return threshold;
+    };
+    match response
+        .answer("state")
+        .and_then(|answer| choice_if_confident(answer, crate::llm::CHOICE_MIN_CONFIDENCE))
+    {
+        Some("stable") => "stable",
+        Some("contested") => "contested",
+        Some("restructuring") => "restructuring",
+        _ => threshold,
+    }
+}
+
+#[cfg(not(feature = "server"))]
+async fn domain_state_label(correction_rate: f64, contradiction_density: f64) -> &'static str {
+    threshold_domain_state(correction_rate, contradiction_density)
+}
+
 pub async fn refresh_domain_metrics(pool: &PgPool) -> Result<(), PorqueMemoryError> {
     let domains: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT COALESCE(domain, 'general') FROM feedback_signals WHERE created_at > NOW() - INTERVAL '7 days'",
@@ -45,13 +126,7 @@ pub async fn refresh_domain_metrics(pool: &PgPool) -> Result<(), PorqueMemoryErr
         .fetch_one(pool)
         .await?;
 
-        let state = if correction_rate > 0.25 || contradiction_density > 0.15 {
-            "restructuring"
-        } else if correction_rate > 0.1 {
-            "contested"
-        } else {
-            "stable"
-        };
+        let state = domain_state_label(correction_rate, contradiction_density).await;
 
         sqlx::query(
             "INSERT INTO restructuring_domains (domain, state, correction_rate, contradiction_density, updated_at)
@@ -81,4 +156,78 @@ pub async fn refresh_domain_metrics(pool: &PgPool) -> Result<(), PorqueMemoryErr
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_rates_use_thresholds() {
+        assert_eq!(threshold_domain_state(0.0, 0.0), "stable");
+        assert_eq!(threshold_domain_state(0.2, 0.0), "contested");
+        assert_eq!(threshold_domain_state(0.3, 0.0), "restructuring");
+        assert_eq!(threshold_domain_state(0.0, 0.2), "restructuring");
+        assert!(!in_gray_band(0.0, 0.0));
+        assert!(!in_gray_band(0.2, 0.0));
+        assert!(in_gray_band(0.10, 0.0));
+        assert!(in_gray_band(0.0, 0.15));
+    }
+
+    #[cfg(feature = "server")]
+    mod jev {
+        use super::*;
+        use crate::llm::jev::test_client_for;
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn choice_body(choice: &str, confidence: f64) -> serde_json::Value {
+            json!({
+                "model": "jev-latest",
+                "answers": {
+                    "state": {
+                        "type": "choice",
+                        "choice": choice,
+                        "probabilities": {},
+                        "confidence": confidence
+                    }
+                },
+                "usage": { "input_tokens": 4, "output_tokens": 1 }
+            })
+        }
+
+        #[tokio::test]
+        async fn gray_band_uses_choice() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(choice_body("contested", 0.9)),
+                )
+                .mount(&server)
+                .await;
+            let jev = test_client_for(&server.uri());
+            let label = domain_state_from_jev(&jev, 0.10, 0.0, "stable").await;
+            assert_eq!(label, "contested");
+        }
+
+        #[tokio::test]
+        async fn gray_band_timeout_keeps_threshold() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(choice_body("restructuring", 0.9))
+                        .set_delay(Duration::from_secs(2)),
+                )
+                .mount(&server)
+                .await;
+            let jev = test_client_for(&server.uri()).with_timeout(Duration::from_millis(40));
+            let label = domain_state_from_jev(&jev, 0.10, 0.0, "stable").await;
+            assert_eq!(label, "stable");
+        }
+    }
 }

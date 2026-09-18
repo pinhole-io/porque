@@ -223,6 +223,28 @@ impl PostgresMemoryStore {
         Ok(id)
     }
 
+    /// Recent active facts in a domain for near-duplicate checks.
+    pub async fn recent_active_facts(
+        &self,
+        domain: &str,
+        limit: i64,
+    ) -> Result<Vec<(Uuid, String)>, PorqueMemoryError> {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            r#"SELECT id, content FROM memories
+               WHERE memory_type = 'fact'
+                 AND domain = $1
+                 AND state = 'stable'
+                 AND (valid_until IS NULL OR valid_until > NOW())
+               ORDER BY updated_at DESC
+               LIMIT $2"#,
+        )
+        .bind(domain)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     pub async fn ensure_outbox_upsert_in_tx<'e, E>(
         &self,
         e: E,

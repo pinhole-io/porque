@@ -10,12 +10,13 @@ use crate::config::PorqueConfig;
 use crate::consolidation::restructuring::active_restructuring_domains;
 use crate::embedder::PorqueEmbedder;
 use crate::graphiti::{
-    format_graph_context_markdown, messages_for_turn, spawn_ingest, GraphContextSource,
+    format_graph_context_markdown, maybe_spawn_ingest, messages_for_turn, GraphContextSource,
 };
 use crate::llm::{JevClient, LlmClient};
 use crate::memory::{
-    distill_should_persist, distill_turn_with_fallback, DistilledFact, DistilledPattern,
-    MemoryRetriever, MemoryType, RetrievalOutput, RetrievalQuery, RetrieveOpts, TurnDistillation,
+    distill_should_persist, distill_turn_with_fallback, fact_is_near_duplicate,
+    facts_should_persist, lexical_overlap, DistilledFact, DistilledPattern, MemoryRetriever,
+    MemoryType, RetrievalOutput, RetrievalQuery, RetrieveOpts, TurnDistillation,
 };
 use crate::personality::{
     assemble, assemble_dynamic, detect_mode_with_jev, restructuring_supplement_md,
@@ -275,13 +276,14 @@ impl TurnEngine {
         self.distill_and_persist(&turn, response).await?;
 
         if self.config.graphiti_url.is_some() && self.config.graphiti_ingest_enabled {
-            spawn_ingest(
+            maybe_spawn_ingest(
                 self.graph_context.clone(),
                 session_id.to_string(),
                 turn.id,
                 input.to_string(),
                 response.to_string(),
                 turn.created_at,
+                self.jev.clone(),
             );
         }
 
@@ -504,13 +506,14 @@ impl TurnEngine {
         self.distill_and_persist(&turn, &response).await?;
 
         if self.config.graphiti_url.is_some() && self.config.graphiti_ingest_enabled {
-            spawn_ingest(
+            maybe_spawn_ingest(
                 self.graph_context.clone(),
                 group_id,
                 turn.id,
                 req.input.clone(),
                 response.clone(),
                 turn.created_at,
+                self.jev.clone(),
             );
         }
 
@@ -587,7 +590,15 @@ impl TurnEngine {
         )
         .await?;
 
-        for fact in &distilled.facts {
+        let keep = facts_should_persist(self.jev.as_ref(), &distilled.facts).await;
+        for (i, fact) in distilled.facts.iter().enumerate() {
+            if keep
+                .as_ref()
+                .is_some_and(|flags| flags.get(i) == Some(&false))
+            {
+                tracing::info!(turn_id = %turn.id, "distill: skipped fact");
+                continue;
+            }
             self.persist_distilled_fact(turn, fact).await?;
         }
 
@@ -612,6 +623,21 @@ impl TurnEngine {
         {
             let _ = existing;
             return Ok(());
+        }
+
+        if let Ok(recent) = self.memory_store.recent_active_facts(&domain, 8).await {
+            if let Some((_, content)) = recent.iter().max_by(|a, b| {
+                lexical_overlap(&fact.content, &a.1)
+                    .partial_cmp(&lexical_overlap(&fact.content, &b.1))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                if lexical_overlap(&fact.content, content) >= 0.25
+                    && fact_is_near_duplicate(self.jev.as_ref(), fact, content).await
+                {
+                    tracing::info!(turn_id = %turn.id, "distill: skipped near-duplicate fact");
+                    return Ok(());
+                }
+            }
         }
 
         let payload = self

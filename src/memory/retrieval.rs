@@ -240,7 +240,7 @@ impl MemoryRetriever {
                 .collect()
         };
 
-        let vocal = derive_explicit_voice(query);
+        let vocal = self.explicit_voice(query).await;
 
         let applies_overrides = self.pattern_applies_overrides(query, &memories).await;
 
@@ -256,6 +256,10 @@ impl MemoryRetriever {
             &applies_overrides,
         )?;
 
+        let cluster_winners = self
+            .pattern_cluster_jev_winners(query, &filtered_scored, &applies_overrides)
+            .await;
+
         let merged = reconcile_pattern_preferences_inner(
             query,
             vocal,
@@ -264,6 +268,7 @@ impl MemoryRetriever {
             session_id,
             &mut logs,
             &applies_overrides,
+            &cluster_winners,
         )?;
 
         let contradiction_ids: Vec<Uuid> = merged.iter().map(|s| s.memory.id).collect();
@@ -285,6 +290,7 @@ impl MemoryRetriever {
             &jev_winners,
         );
 
+        let merged = self.rerank_with_jev(query, merged).await;
         let budgeted = prioritize_within_budget(&merged, opts.max_budget_items);
 
         for sel in budgeted.iter() {
@@ -324,6 +330,44 @@ impl MemoryRetriever {
         }
         let _ = (query, memories);
         HashMap::new()
+    }
+
+    async fn explicit_voice(&self, query: &RetrievalQuery) -> Option<ExplicitVoice> {
+        let heuristic = derive_explicit_voice(query);
+        #[cfg(feature = "server")]
+        if let Some(jev) = &self.jev {
+            if let Some(voice) = judge_explicit_voice(jev, query).await {
+                return Some(voice);
+            }
+        }
+        heuristic
+    }
+
+    async fn pattern_cluster_jev_winners(
+        &self,
+        query: &RetrievalQuery,
+        ranked: &[ScoredMemory],
+        applies_overrides: &HashMap<Uuid, f32>,
+    ) -> HashMap<String, Uuid> {
+        #[cfg(feature = "server")]
+        if let Some(jev) = &self.jev {
+            return judge_pattern_clusters(jev, query, ranked, applies_overrides).await;
+        }
+        let _ = (query, ranked, applies_overrides);
+        HashMap::new()
+    }
+
+    async fn rerank_with_jev(
+        &self,
+        query: &RetrievalQuery,
+        items: Vec<ScoredMemory>,
+    ) -> Vec<ScoredMemory> {
+        #[cfg(feature = "server")]
+        if let Some(jev) = &self.jev {
+            return rerank_memories_jev(jev, query, items).await;
+        }
+        let _ = query;
+        items
     }
 
     async fn contradiction_jev_winners(
@@ -712,6 +756,181 @@ fn decay_from_rank(rank: usize) -> f32 {
     (1.0_f32 - rank as f32 * 0.035_f32).clamp(0.08_f32, 1.0_f32)
 }
 
+#[cfg(feature = "server")]
+async fn judge_explicit_voice(
+    jev: &crate::llm::JevClient,
+    query: &RetrievalQuery,
+) -> Option<ExplicitVoice> {
+    use superglue::systemone::{choice_if_confident, Choice, Questions, SystemOneRequest};
+
+    let mut questions = Questions::new();
+    questions.insert(
+        "voice",
+        Choice::new("Did the user ask for a specific answer length or voice?")
+            .option("concise", "Short, terse, or brief answers.")
+            .option("detailed", "Long, thorough, or detailed answers.")
+            .option("none", "No explicit length preference."),
+    );
+    let state = serde_json::json!({
+        "query": crate::llm::clip_state(&query.embedding_source_text, 400),
+        "explicit_instruction": query
+            .explicit_instruction
+            .as_deref()
+            .map(|s| crate::llm::clip_state(s, 160)),
+    });
+    tracing::info!(model = %jev.model(), "retrieval: voice started");
+    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
+    let response = jev.evaluate(request).await?;
+    let choice = choice_if_confident(response.answer("voice")?, crate::llm::CHOICE_MIN_CONFIDENCE)?;
+    tracing::info!(choice, "retrieval: voice finished");
+    match choice {
+        "concise" => Some(ExplicitVoice::Concise),
+        "detailed" => Some(ExplicitVoice::Detailed),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "server")]
+async fn judge_pattern_clusters(
+    jev: &crate::llm::JevClient,
+    query: &RetrievalQuery,
+    ranked: &[ScoredMemory],
+    applies_overrides: &HashMap<Uuid, f32>,
+) -> HashMap<String, Uuid> {
+    use superglue::systemone::{choice_if_confident, Choice, Questions, SystemOneRequest};
+
+    let mut keyed: HashMap<String, Vec<&ScoredMemory>> = HashMap::new();
+    for sm in ranked {
+        if matches!(sm.memory.memory_type, MemoryType::Pattern) {
+            keyed
+                .entry(grouping_key_pattern(&sm.memory))
+                .or_default()
+                .push(sm);
+        }
+    }
+    let mut close = Vec::new();
+    for (key, mut cluster) in keyed {
+        if cluster.len() < 2 {
+            continue;
+        }
+        cluster.sort_by(|a, b| pattern_rank_cmp(a, b, None, query, applies_overrides));
+        let top = applies_score_with_overrides(&cluster[0].memory, query, applies_overrides);
+        let next = applies_score_with_overrides(&cluster[1].memory, query, applies_overrides);
+        if (top - next).abs() < query.pattern_conflict_delta_threshold {
+            close.push((key, cluster));
+        }
+    }
+    if close.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut questions = Questions::new();
+    let mut cluster_json = Vec::new();
+    for (key, cluster) in &close {
+        let mut choice = Choice::new("Which stored pattern should apply for this turn?");
+        let mut members = Vec::new();
+        for sm in cluster.iter().take(4) {
+            choice = choice.option(sm.memory.id.to_string(), memory_line(&sm.memory));
+            members.push(serde_json::json!({
+                "id": sm.memory.id,
+                "summary": memory_line(&sm.memory),
+            }));
+        }
+        questions.insert(format!("cluster:{key}"), choice);
+        cluster_json.push(serde_json::json!({ "key": key, "members": members }));
+    }
+    let state = serde_json::json!({
+        "query": crate::llm::clip_state(&query.embedding_source_text, 400),
+        "mode": query.mode,
+        "clusters": cluster_json,
+    });
+    tracing::info!(
+        model = %jev.model(),
+        clusters = close.len(),
+        "retrieval: pattern cluster started"
+    );
+    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
+    let Some(response) = jev.evaluate(request).await else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for (key, cluster) in close {
+        let Some(answer) = response.answer(&format!("cluster:{key}")) else {
+            continue;
+        };
+        let Some(choice) = choice_if_confident(answer, crate::llm::CHOICE_MIN_CONFIDENCE) else {
+            continue;
+        };
+        let Ok(winner) = Uuid::parse_str(choice) else {
+            continue;
+        };
+        if cluster.iter().any(|sm| sm.memory.id == winner) {
+            out.insert(key, winner);
+        }
+    }
+    tracing::info!(winners = out.len(), "retrieval: pattern cluster finished");
+    out
+}
+
+#[cfg(feature = "server")]
+async fn rerank_memories_jev(
+    jev: &crate::llm::JevClient,
+    query: &RetrievalQuery,
+    mut items: Vec<ScoredMemory>,
+) -> Vec<ScoredMemory> {
+    use superglue::systemone::{Questions, Score, SystemOneRequest};
+
+    if items.is_empty() {
+        return items;
+    }
+    items.sort_by(|a, b| {
+        b.relevance
+            .partial_cmp(&a.relevance)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let cap = items.len().min(16);
+    let mut questions = Questions::new();
+    let mut mem_json = Vec::new();
+    for sm in items.iter().take(cap) {
+        let key = format!("mem:{}", sm.memory.id);
+        questions.insert(
+            key,
+            Score::new("How much does this memory help answer the current turn?").levels([
+                "Not useful for this turn",
+                "Somewhat useful",
+                "Directly useful",
+            ]),
+        );
+        mem_json.push(serde_json::json!({
+            "id": sm.memory.id,
+            "type": format!("{:?}", sm.memory.memory_type),
+            "summary": memory_line(&sm.memory),
+        }));
+    }
+    let state = serde_json::json!({
+        "query": crate::llm::clip_state(&query.embedding_source_text, 400),
+        "mode": query.mode,
+        "memories": mem_json,
+    });
+    tracing::info!(
+        model = %jev.model(),
+        candidates = cap,
+        "retrieval: rerank started"
+    );
+    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
+    let Some(response) = jev.evaluate(request).await else {
+        return items;
+    };
+    for sm in items.iter_mut().take(cap) {
+        let key = format!("mem:{}", sm.memory.id);
+        if let Some(score) = response.answer(&key).and_then(|a| a.score()) {
+            sm.relevance = (score / 2.0).clamp(0.0, 1.0) as f32;
+        }
+    }
+    tracing::info!("retrieval: rerank finished");
+    items
+}
+
 fn derive_explicit_voice(q: &RetrievalQuery) -> Option<ExplicitVoice> {
     let blob = format!(
         "{} {}",
@@ -1071,6 +1290,7 @@ pub fn reconcile_pattern_preferences(
         session_id,
         logs,
         &HashMap::new(),
+        &HashMap::new(),
     )
 }
 
@@ -1083,6 +1303,7 @@ fn reconcile_pattern_preferences_inner(
     session_id: Option<Uuid>,
     logs: &mut Vec<RetrievalLogEntry>,
     applies_overrides: &HashMap<Uuid, f32>,
+    cluster_winners: &HashMap<String, Uuid>,
 ) -> Result<Vec<ScoredMemory>, PorqueMemoryError> {
     let explicit = derive_explicit_voice(query).or(prior_explicit_voice);
 
@@ -1108,11 +1329,18 @@ fn reconcile_pattern_preferences_inner(
     for (key, mut cluster) in keyed {
         cluster.sort_by(|a, b| pattern_rank_cmp(a, b, explicit.as_ref(), query, applies_overrides));
 
-        let best = cluster.first().cloned().unwrap();
+        let best = cluster_winners
+            .get(&key)
+            .and_then(|id| cluster.iter().find(|sm| sm.memory.id == *id).cloned())
+            .or_else(|| cluster.first().cloned())
+            .unwrap();
 
         winners.push(best.clone());
 
-        for loser in cluster.into_iter().skip(1) {
+        for loser in cluster
+            .into_iter()
+            .filter(|sm| sm.memory.id != best.memory.id)
+        {
             logs.push(RetrievalLogEntry {
                 retrieval_query_id,
                 session_id,
@@ -1865,6 +2093,104 @@ mod tests {
                 judge_contradiction_winners(&jev, &stub_retrieval_query(), &[sm_a, sm_b], &[c])
                     .await;
             assert!(winners.is_empty());
+        }
+
+        #[tokio::test]
+        async fn voice_choice_selects_concise() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(choice_answers(&[("voice", "concise", 0.9)])),
+                )
+                .mount(&server)
+                .await;
+            let jev = test_client_for(&server.uri());
+            let voice = judge_explicit_voice(&jev, &stub_retrieval_query()).await;
+            assert_eq!(voice, Some(ExplicitVoice::Concise));
+        }
+
+        #[tokio::test]
+        async fn pattern_cluster_choice_picks_second() {
+            let first = stub_memory(Uuid::new_v4(), MemoryType::Pattern, MemoryState::Stable);
+            let mut second = stub_memory(Uuid::new_v4(), MemoryType::Pattern, MemoryState::Stable);
+            second.content = "other pattern".into();
+            let sm1 = ScoredMemory {
+                memory: first.clone(),
+                similarity: 0.9,
+                relevance: 0.8,
+            };
+            let sm2 = ScoredMemory {
+                memory: second.clone(),
+                similarity: 0.9,
+                relevance: 0.8,
+            };
+            let mut query = stub_retrieval_query();
+            query.pattern_conflict_delta_threshold = 0.5;
+            let server = MockServer::start().await;
+            let key = grouping_key_pattern(&first);
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(choice_answers(&[(
+                    &format!("cluster:{key}"),
+                    &second.id.to_string(),
+                    0.9,
+                )])))
+                .mount(&server)
+                .await;
+            let jev = test_client_for(&server.uri());
+            let winners =
+                judge_pattern_clusters(&jev, &query, &[sm1.clone(), sm2.clone()], &HashMap::new())
+                    .await;
+            assert_eq!(winners.get(&key).copied(), Some(second.id));
+            let mut logs = vec![];
+            let merged = reconcile_pattern_preferences_inner(
+                &query,
+                None,
+                vec![sm1, sm2],
+                Uuid::new_v4(),
+                None,
+                &mut logs,
+                &HashMap::new(),
+                &winners,
+            )
+            .unwrap();
+            assert_eq!(merged[0].memory.id, second.id);
+            assert!(logs
+                .iter()
+                .any(|l| l.action.starts_with("filtered_pattern_conflict")));
+        }
+
+        #[tokio::test]
+        async fn rerank_updates_relevance_from_score() {
+            let mem = stub_memory(Uuid::new_v4(), MemoryType::Fact, MemoryState::Stable);
+            let sm = ScoredMemory {
+                memory: mem.clone(),
+                similarity: 0.4,
+                relevance: 0.2,
+            };
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "model": "jev-latest",
+                    "answers": {
+                        format!("mem:{}", mem.id): {
+                            "type": "score",
+                            "score": 2.0,
+                            "legend": {},
+                            "probabilities": {},
+                            "confidence": 0.8
+                        }
+                    },
+                    "usage": { "input_tokens": 4, "output_tokens": 1 }
+                })))
+                .mount(&server)
+                .await;
+            let jev = test_client_for(&server.uri());
+            let out = rerank_memories_jev(&jev, &stub_retrieval_query(), vec![sm]).await;
+            assert!((out[0].relevance - 1.0).abs() < f32::EPSILON);
         }
     }
 }
