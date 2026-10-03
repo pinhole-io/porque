@@ -14,7 +14,7 @@ RED := $(shell printf '\033[0;31m')
 NC := $(shell printf '\033[0m')
 
 DOCKER_DIR := .docker
-COMPOSE := docker compose -f $(DOCKER_DIR)/docker-compose.yaml
+COMPOSE := COMPOSE_IGNORE_ORPHANS=true docker compose -f $(DOCKER_DIR)/docker-compose.yaml
 
 # Load .env when present (e.g. OPENAI_API_KEY)
 ifneq (,$(wildcard .env))
@@ -70,15 +70,16 @@ infra-reset: ## Stop infra and remove volumes (destructive)
 
 wait-infra: infra-up ## Wait until Postgres, Redis, Qdrant, and Graphiti accept connections (up to 120s)
 	@echo "${BLUE}Waiting for Postgres (5432), Redis (6379), Qdrant (6334), Graphiti (8000)...${NC}"
-	@ports_ok() { \
+	@services_ok() { \
 		timeout 1 bash -c 'echo >/dev/tcp/127.0.0.1/5432' 2>/dev/null \
 			&& timeout 1 bash -c 'echo >/dev/tcp/127.0.0.1/6379' 2>/dev/null \
 			&& timeout 1 bash -c 'echo >/dev/tcp/127.0.0.1/6334' 2>/dev/null \
-			&& timeout 1 bash -c 'echo >/dev/tcp/127.0.0.1/8000' 2>/dev/null; \
+			&& curl --fail --silent --show-error http://127.0.0.1:6333/healthz >/dev/null \
+			&& curl --fail --silent --show-error http://127.0.0.1:8000/healthcheck >/dev/null; \
 	}; \
-	if ! ports_ok; then \
+	if ! services_ok; then \
 		for i in $$(seq 1 120); do \
-			if ports_ok; then break; fi; \
+			if services_ok; then break; fi; \
 			if [ $$i -eq 120 ]; then \
 				echo "${RED}Timed out waiting for dev infrastructure.${NC}"; \
 				echo "${YELLOW}Try:${NC} make infra-status"; \

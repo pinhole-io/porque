@@ -175,6 +175,7 @@ pub struct InsertSuccessorHint {
     pub summary: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct IndexOutboxItem {
     pub id: i64,
     pub memory_id: Uuid,

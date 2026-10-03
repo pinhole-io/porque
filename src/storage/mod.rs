@@ -30,6 +30,6 @@ pub use turn_store::{InsertFeedback, InsertTurn, PostgresTurnStore, TurnStore};
 #[cfg(feature = "qdrant")]
 pub use qdrant_index::QdrantMemoryIndex;
 
-pub use outbox::drain_memory_outbox;
+pub use outbox::{drain_memory_outbox, drain_memory_outbox_with_embedder};
 
 pub use index_payload::finalize_memory_qdrant_payload;

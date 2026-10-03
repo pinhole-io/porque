@@ -60,7 +60,8 @@ impl AppState {
             &config.embedding_model,
         );
 
-        let llm = if config.turns_enabled {
+        // A host can own the visible turn while Porque uses the client only for distillation.
+        let llm = if should_build_llm(config.turns_enabled, config.openai_api_key.is_some()) {
             Some(LlmClient::from_config(&config)?)
         } else {
             None
@@ -118,6 +119,10 @@ impl AppState {
     }
 }
 
+fn should_build_llm(turns_enabled: bool, has_api_key: bool) -> bool {
+    turns_enabled || has_api_key
+}
+
 async fn build_vector_index(
     config: &PorqueConfig,
 ) -> Result<Arc<dyn MemoryVectorIndex>, PorqueError> {
@@ -132,6 +137,7 @@ async fn build_vector_index(
         )
         .await
         .map_err(PorqueError::Memory)?;
+        idx.ensure_collection().await.map_err(PorqueError::Memory)?;
         return Ok(Arc::new(idx));
     }
     let _ = config;
@@ -164,3 +170,15 @@ async fn build_caches(
 }
 
 use crate::storage::{RedisHotCache, RedisWarmBlobCache};
+
+#[cfg(test)]
+mod tests {
+    use super::should_build_llm;
+
+    #[test]
+    fn external_agent_key_enables_distillation_llm() {
+        assert!(should_build_llm(false, true));
+        assert!(!should_build_llm(false, false));
+        assert!(should_build_llm(true, false));
+    }
+}

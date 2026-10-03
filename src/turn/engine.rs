@@ -23,8 +23,8 @@ use crate::personality::{
     PromptHarnessInput,
 };
 use crate::storage::{
-    HotContextCache, InsertTurn, MemoryVectorIndex, PorqueMemoryStore, PostgresMemoryStore,
-    TurnStore, UpsertMemory, WarmPathBlobCache,
+    drain_memory_outbox_with_embedder, HotContextCache, InsertTurn, MemoryVectorIndex,
+    PorqueMemoryStore, PostgresMemoryStore, TurnStore, UpsertMemory, WarmPathBlobCache,
 };
 use crate::training::outbox::enqueue_training_row;
 use crate::{PorqueError, PorqueMemoryError};
@@ -604,6 +604,18 @@ impl TurnEngine {
 
         for pattern in &distilled.patterns {
             self.persist_distilled_pattern(turn, pattern).await?;
+        }
+
+        if drain_memory_outbox_with_embedder(
+            self.memory_store.as_ref(),
+            self.vector_index.as_ref(),
+            self.embedder.as_ref(),
+            64,
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!("memory index drain degraded; pending rows will retry");
         }
 
         Ok(())

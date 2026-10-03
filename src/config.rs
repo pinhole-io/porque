@@ -47,6 +47,18 @@ pub enum ConfigError {
 
 impl PorqueConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_env_with_turns(None)
+    }
+
+    /// Load configuration for a host that owns the model loop.
+    ///
+    /// This mode disables Porque's internal turn completer and does not require
+    /// `OPENAI_API_KEY`.
+    pub fn from_env_for_external_agent() -> Result<Self, ConfigError> {
+        Self::from_env_with_turns(Some(false))
+    }
+
+    fn from_env_with_turns(turns_enabled: Option<bool>) -> Result<Self, ConfigError> {
         let database_url = env::var(ENV_DATABASE_URL)
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -57,7 +69,8 @@ impl PorqueConfig {
                 ENV_DATABASE_URL_ALT,
             ))?;
 
-        let turns_enabled = env_truthy("PORQUE_TURNS_ENABLED", true);
+        let turns_enabled =
+            turns_enabled.unwrap_or_else(|| env_truthy("PORQUE_TURNS_ENABLED", true));
         let openai_api_key = env::var("OPENAI_API_KEY")
             .ok()
             .map(|s| s.trim().to_string())
