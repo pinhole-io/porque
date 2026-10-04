@@ -152,7 +152,7 @@ cargo test --no-default-features --features qdrant
 | `QDRANT_URL` | no | Semantic index |
 | `QDRANT_DIMS` | no | Vector dimensions (default `1536`) |
 | `PORQUE_EMBEDDER` | no | `lexical` or `openai` |
-| `PORQUE_EMBEDDING_MODEL` | no | Embedding model; tagged form is `provider:embedding:model` |
+| `PORQUE_EMBEDDING_MODEL` | no | Embedding model; for example, `openai:text-embedding-3-small` |
 | `PORQUE_CONSOLIDATION_ENABLED` | no | Background nightly/weekly jobs |
 | `PORQUE_ADMIN_ENABLED` | no | `/v1/admin/*` routes |
 | `CLICKHOUSE_URL` | no | Training log sink (with `clickhouse` feature) |

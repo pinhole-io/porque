@@ -171,12 +171,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tagged_model_is_sent_to_a_gateway() {
+    async fn standard_model_id_is_sent_to_a_gateway() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/embeddings"))
             .and(body_json(json!({
-                "model": "openai:embedding:text-embedding-3-small",
+                "model": "openai:text-embedding-3-small",
                 "input": "hello",
                 "dimensions": 2
             })))
@@ -186,7 +186,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let embedder = embedder(&server, "openai:embedding:text-embedding-3-small", 2);
+        let embedder = embedder(&server, "openai:text-embedding-3-small", 2);
 
         let vector = match embedder.embed("hello").await {
             Ok(vector) => vector,
