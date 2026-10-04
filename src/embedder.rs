@@ -59,6 +59,15 @@ impl OpenAiPorqueEmbedder {
         model_id: &str,
         dimensions: usize,
     ) -> Result<Self, PorqueMemoryError> {
+        let model_id = model_id.trim();
+        if model_id
+            .split_once(':')
+            .is_some_and(|(_, model)| model.starts_with("embedding:"))
+        {
+            return Err(PorqueMemoryError::InvalidState(
+                "embedding model must use provider:model format".to_string(),
+            ));
+        }
         let http = HttpClient::new(ClientConfig {
             timeout: std::time::Duration::from_secs(120),
             ..ClientConfig::default()
@@ -71,7 +80,7 @@ impl OpenAiPorqueEmbedder {
         credentials.insert_base_url(ProviderId::OpenAi, base_url.trim_end_matches('/'));
         Ok(Self {
             dims: dimensions.max(1),
-            model_id: model_id.trim().to_string(),
+            model_id: model_id.to_string(),
             http,
             credentials,
         })
@@ -168,6 +177,21 @@ mod tests {
             Ok(embedder) => embedder,
             Err(error) => panic!("build embedder: {error}"),
         }
+    }
+
+    #[test]
+    fn tagged_model_id_is_rejected() {
+        let error = match OpenAiPorqueEmbedder::new(
+            "https://example.invalid",
+            "not-a-real-key",
+            "openai:embedding:text-embedding-3-small",
+            2,
+        ) {
+            Ok(_) => panic!("tagged embedding model must be rejected"),
+            Err(error) => error,
+        };
+
+        assert!(error.to_string().contains("provider:model format"));
     }
 
     #[tokio::test]
