@@ -150,12 +150,17 @@ cargo test --no-default-features --features qdrant
 | `PORQUE_BIND_ADDR` | no | Default `127.0.0.1:8080` |
 | `REDIS_URL` | no | Hot hints + warm cache |
 | `QDRANT_URL` | no | Semantic index |
+| `QDRANT_DIMS` | no | Vector dimensions (default `1536`) |
+| `PORQUE_EMBEDDER` | no | `lexical` or `openai` |
+| `PORQUE_EMBEDDING_MODEL` | no | Embedding model; tagged form is `provider:embedding:model` |
 | `PORQUE_CONSOLIDATION_ENABLED` | no | Background nightly/weekly jobs |
 | `PORQUE_ADMIN_ENABLED` | no | `/v1/admin/*` routes |
 | `CLICKHOUSE_URL` | no | Training log sink (with `clickhouse` feature) |
 | `PORQUE_GRAPHITI_URL` | no | Graphiti sidecar base URL (e.g. `http://127.0.0.1:8000`) |
 | `PORQUE_GRAPHITI_MAX_FACTS` | no | Max graph facts in prompt (default `10`) |
 | `PORQUE_GRAPHITI_INGEST_ENABLED` | no | Post-turn Graphiti ingest (default on when URL set) |
+
+Changing `PORQUE_EMBEDDING_MODEL` or `QDRANT_DIMS` requires a Qdrant re-index.
 
 ## Examples
 

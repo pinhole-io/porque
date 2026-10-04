@@ -4,7 +4,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 #[cfg(feature = "server")]
-use serde::Deserialize;
+use superglue::embeddings::{EmbeddingInput, EmbeddingRequest};
+#[cfg(feature = "server")]
+use superglue::http::{ClientConfig, HttpClient};
+#[cfg(feature = "server")]
+use superglue::providers::{ProviderCredentials, ProviderId};
 
 use crate::PorqueMemoryError;
 
@@ -38,26 +42,13 @@ impl PorqueEmbedder for LexicalNoopEmbedder {
     }
 }
 
-#[cfg(feature = "server")]
-#[derive(Debug, Deserialize)]
-struct EmbeddingsEnvelope {
-    data: Vec<EmbeddingRow>,
-}
-
-#[cfg(feature = "server")]
-#[derive(Debug, Deserialize)]
-struct EmbeddingRow {
-    embedding: Vec<f32>,
-}
-
-/// OpenAI-compatible embeddings HTTP client.
+/// Superglue-backed OpenAI-compatible embeddings client.
 #[cfg(feature = "server")]
 pub struct OpenAiPorqueEmbedder {
     dims: usize,
     model_id: String,
-    http: reqwest::Client,
-    endpoint: String,
-    api_key: String,
+    http: HttpClient,
+    credentials: ProviderCredentials,
 }
 
 #[cfg(feature = "server")]
@@ -68,17 +59,21 @@ impl OpenAiPorqueEmbedder {
         model_id: &str,
         dimensions: usize,
     ) -> Result<Self, PorqueMemoryError> {
-        let endpoint = format!("{}/v1/embeddings", base_url.trim_end_matches('/'));
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
-            .build()
-            .map_err(|e| PorqueMemoryError::InvalidState(format!("embedder HTTP client: {e}")))?;
+        let http = HttpClient::new(ClientConfig {
+            timeout: std::time::Duration::from_secs(120),
+            ..ClientConfig::default()
+        })
+        .map_err(|error| {
+            PorqueMemoryError::InvalidState(format!("embedder HTTP client: {error}"))
+        })?;
+        let mut credentials = ProviderCredentials::new();
+        credentials.insert_key(ProviderId::OpenAi, api_key.trim());
+        credentials.insert_base_url(ProviderId::OpenAi, base_url.trim_end_matches('/'));
         Ok(Self {
             dims: dimensions.max(1),
             model_id: model_id.trim().to_string(),
             http,
-            endpoint,
-            api_key: api_key.trim().to_string(),
+            credentials,
         })
     }
 }
@@ -96,54 +91,32 @@ impl PorqueEmbedder for OpenAiPorqueEmbedder {
             return Ok(vec![0.0_f32; self.dims]);
         }
 
-        let body = serde_json::json!({
-            "model": self.model_id,
-            "input": trimmed,
-            "dimensions": self.dims,
-        });
-
-        let res = self
-            .http
-            .post(&self.endpoint)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| PorqueMemoryError::InvalidState(format!("embeddings HTTP: {e}")))?;
-
-        if !res.status().is_success() {
-            let status = res.status();
-            let err_body = res.text().await.unwrap_or_else(|_| "(no body)".into());
-            return Err(PorqueMemoryError::InvalidState(format!(
-                "embeddings API {status}: {err_body}"
-            )));
-        }
-
-        let parsed: EmbeddingsEnvelope = res
-            .json()
-            .await
-            .map_err(|e| PorqueMemoryError::InvalidState(format!("embeddings decode: {e}")))?;
-
-        let mut v = parsed
-            .data
+        let outcome = superglue::embeddings::embed(
+            &self.http,
+            &self.credentials,
+            EmbeddingRequest {
+                model: self.model_id.clone(),
+                input: EmbeddingInput::Text(trimmed.to_string()),
+                dimensions: Some(self.dims),
+            },
+        )
+        .await
+        .map_err(|error| PorqueMemoryError::InvalidState(format!("embeddings API: {error}")))?;
+        let vector = outcome
+            .embeddings
             .first()
-            .map(|row| row.embedding.clone())
+            .map(|embedding| embedding.vector.clone())
             .ok_or_else(|| {
                 PorqueMemoryError::InvalidState("embeddings missing data[].embedding".into())
             })?;
-
-        match v.len().cmp(&self.dims) {
-            std::cmp::Ordering::Equal => Ok(v),
-            std::cmp::Ordering::Greater => {
-                v.truncate(self.dims);
-                Ok(v)
-            }
-            std::cmp::Ordering::Less => {
-                v.resize(self.dims, 0.0);
-                Ok(v)
-            }
+        if vector.len() != self.dims {
+            return Err(PorqueMemoryError::InvalidState(format!(
+                "embedding dimensions do not match index: expected {}, got {}",
+                self.dims,
+                vector.len()
+            )));
         }
+        Ok(vector)
     }
 }
 
@@ -180,5 +153,85 @@ pub fn build_embedder(
             Arc::new(LexicalNoopEmbedder::new(dims))
         }
         _ => Arc::new(LexicalNoopEmbedder::new(dims)),
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod tests {
+    use super::{OpenAiPorqueEmbedder, PorqueEmbedder};
+    use serde_json::json;
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn embedder(server: &MockServer, model: &str, dimensions: usize) -> OpenAiPorqueEmbedder {
+        match OpenAiPorqueEmbedder::new(&server.uri(), "not-a-real-key", model, dimensions) {
+            Ok(embedder) => embedder,
+            Err(error) => panic!("build embedder: {error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tagged_model_is_sent_to_a_gateway() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .and(body_json(json!({
+                "model": "openai:embedding:text-embedding-3-small",
+                "input": "hello",
+                "dimensions": 2
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"index": 0, "embedding": [0.1, 0.2]}],
+                "model": "text-embedding-3-small"
+            })))
+            .mount(&server)
+            .await;
+        let embedder = embedder(&server, "openai:embedding:text-embedding-3-small", 2);
+
+        let vector = match embedder.embed("hello").await {
+            Ok(vector) => vector,
+            Err(error) => panic!("embed: {error}"),
+        };
+
+        assert_eq!(vector, vec![0.1, 0.2]);
+    }
+
+    #[tokio::test]
+    async fn dimension_mismatch_is_rejected() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"index": 0, "embedding": [0.1]}],
+                "model": "text-embedding-3-small"
+            })))
+            .mount(&server)
+            .await;
+        let embedder = embedder(&server, "text-embedding-3-small", 2);
+
+        let error = match embedder.embed("hello").await {
+            Ok(_) => panic!("dimension mismatch must fail"),
+            Err(error) => error,
+        };
+
+        assert!(error.to_string().contains("expected 2, got 1"));
+    }
+
+    #[tokio::test]
+    async fn empty_input_returns_a_zero_vector_without_http() {
+        let server = MockServer::start().await;
+        let embedder = embedder(&server, "text-embedding-3-small", 2);
+
+        let vector = match embedder.embed("  \n ").await {
+            Ok(vector) => vector,
+            Err(error) => panic!("embed empty input: {error}"),
+        };
+
+        assert_eq!(vector, vec![0.0, 0.0]);
+        let requests = match server.received_requests().await {
+            Some(requests) => requests,
+            None => panic!("read received requests"),
+        };
+        assert!(requests.is_empty());
     }
 }
