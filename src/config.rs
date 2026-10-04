@@ -35,6 +35,20 @@ pub struct PorqueConfig {
     pub jev_model: String,
 }
 
+/// Non-sensitive behavior and model choices supplied by an external turn owner.
+#[derive(Debug, Clone)]
+pub struct ExternalAgentOverrides {
+    pub consolidation_enabled: bool,
+    pub graphiti_ingest_enabled: bool,
+    pub graphiti_max_facts: usize,
+    pub graphiti_read_timeout_ms: u64,
+    pub graphiti_ingest_timeout_ms: u64,
+    pub openai_model: String,
+    pub embedding_model: String,
+    pub embedder_kind: String,
+    pub jev_model: String,
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("missing required environment variable {0} (also tried {1})")]
@@ -56,6 +70,65 @@ impl PorqueConfig {
     /// `OPENAI_API_KEY`.
     pub fn from_env_for_external_agent() -> Result<Self, ConfigError> {
         Self::from_env_with_turns(Some(false))
+    }
+
+    /// Load connection and authentication values from the environment, then apply host settings.
+    pub fn from_env_for_external_agent_with(
+        overrides: ExternalAgentOverrides,
+    ) -> Result<Self, ConfigError> {
+        let mut config = Self::from_env_for_external_agent()?;
+        config.apply_external_agent_overrides(overrides)?;
+        Ok(config)
+    }
+
+    fn apply_external_agent_overrides(
+        &mut self,
+        overrides: ExternalAgentOverrides,
+    ) -> Result<(), ConfigError> {
+        validate_bounded("PORQUE_OPENAI_MODEL", &overrides.openai_model, false, 256)?;
+        validate_bounded(
+            "PORQUE_EMBEDDING_MODEL",
+            &overrides.embedding_model,
+            false,
+            256,
+        )?;
+        validate_bounded("PORQUE_JEV_MODEL", &overrides.jev_model, true, 256)?;
+        if !matches!(overrides.embedder_kind.as_str(), "lexical" | "openai") {
+            return Err(ConfigError::Invalid {
+                name: "PORQUE_EMBEDDER",
+                detail: "expected lexical or openai".to_string(),
+            });
+        }
+        if !(1..=1000).contains(&overrides.graphiti_max_facts) {
+            return Err(ConfigError::Invalid {
+                name: "PORQUE_GRAPHITI_MAX_FACTS",
+                detail: "expected 1 through 1000".to_string(),
+            });
+        }
+        if !(100..=120_000).contains(&overrides.graphiti_read_timeout_ms) {
+            return Err(ConfigError::Invalid {
+                name: "PORQUE_GRAPHITI_TIMEOUT_MS",
+                detail: "expected 100 through 120000".to_string(),
+            });
+        }
+        if !(100..=300_000).contains(&overrides.graphiti_ingest_timeout_ms) {
+            return Err(ConfigError::Invalid {
+                name: "PORQUE_GRAPHITI_INGEST_TIMEOUT_MS",
+                detail: "expected 100 through 300000".to_string(),
+            });
+        }
+
+        self.turns_enabled = false;
+        self.consolidation_enabled = overrides.consolidation_enabled;
+        self.graphiti_ingest_enabled = overrides.graphiti_ingest_enabled;
+        self.graphiti_max_facts = overrides.graphiti_max_facts;
+        self.graphiti_read_timeout_ms = overrides.graphiti_read_timeout_ms;
+        self.graphiti_ingest_timeout_ms = overrides.graphiti_ingest_timeout_ms;
+        self.openai_model = overrides.openai_model;
+        self.embedding_model = overrides.embedding_model;
+        self.embedder_kind = overrides.embedder_kind;
+        self.jev_model = overrides.jev_model;
+        Ok(())
     }
 
     fn from_env_with_turns(turns_enabled: Option<bool>) -> Result<Self, ConfigError> {
@@ -155,6 +228,24 @@ impl PorqueConfig {
     }
 }
 
+fn validate_bounded(
+    name: &'static str,
+    value: &str,
+    allow_empty: bool,
+    max_bytes: usize,
+) -> Result<(), ConfigError> {
+    if value.len() > max_bytes
+        || (!allow_empty && value.is_empty())
+        || value.chars().any(char::is_control)
+    {
+        return Err(ConfigError::Invalid {
+            name,
+            detail: "value is invalid".to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn env_truthy(name: &str, default: bool) -> bool {
     match env::var(name) {
         Ok(v) => matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"),
@@ -170,5 +261,60 @@ mod tests {
     fn missing_database_url_is_actionable() {
         let err = PorqueConfig::from_env().unwrap_err();
         assert!(matches!(err, ConfigError::MissingDatabaseUrl(..)));
+    }
+
+    #[test]
+    fn external_overrides_change_behavior_but_not_connections_or_authentication() {
+        let mut config = PorqueConfig {
+            database_url: "postgres://local".to_string(),
+            redis_url: Some("redis://local".to_string()),
+            qdrant_url: Some("http://local".to_string()),
+            qdrant_collection: "memory".to_string(),
+            qdrant_dims: 1536,
+            openai_api_key: Some("not-a-real-key".to_string()),
+            openai_base_url: "https://example.invalid".to_string(),
+            openai_model: "old-model".to_string(),
+            embedding_model: "old-embedding".to_string(),
+            embedder_kind: "lexical".to_string(),
+            bind_addr: "127.0.0.1:8080".to_string(),
+            turns_enabled: true,
+            consolidation_enabled: false,
+            clickhouse_url: None,
+            admin_enabled: false,
+            graphiti_url: Some("http://graphiti".to_string()),
+            graphiti_max_facts: 10,
+            graphiti_ingest_enabled: false,
+            graphiti_read_timeout_ms: 5000,
+            graphiti_ingest_timeout_ms: 15_000,
+            typesafe_api_key: Some("not-a-real-key".to_string()),
+            typesafe_base_url: Some("https://typesafe.invalid".to_string()),
+            jev_model: "old-jev".to_string(),
+        };
+        let result = config.apply_external_agent_overrides(ExternalAgentOverrides {
+            consolidation_enabled: true,
+            graphiti_ingest_enabled: true,
+            graphiti_max_facts: 20,
+            graphiti_read_timeout_ms: 7000,
+            graphiti_ingest_timeout_ms: 17_000,
+            openai_model: "new-model".to_string(),
+            embedding_model: "new-embedding".to_string(),
+            embedder_kind: "openai".to_string(),
+            jev_model: "new-jev".to_string(),
+        });
+
+        assert!(result.is_ok());
+        assert_eq!(config.database_url, "postgres://local");
+        assert_eq!(config.redis_url.as_deref(), Some("redis://local"));
+        assert_eq!(config.qdrant_url.as_deref(), Some("http://local"));
+        assert_eq!(config.openai_api_key.as_deref(), Some("not-a-real-key"));
+        assert_eq!(config.typesafe_api_key.as_deref(), Some("not-a-real-key"));
+        assert!(!config.turns_enabled);
+        assert!(config.consolidation_enabled);
+        assert!(config.graphiti_ingest_enabled);
+        assert_eq!(config.graphiti_max_facts, 20);
+        assert_eq!(config.openai_model, "new-model");
+        assert_eq!(config.embedding_model, "new-embedding");
+        assert_eq!(config.embedder_kind, "openai");
+        assert_eq!(config.jev_model, "new-jev");
     }
 }
