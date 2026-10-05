@@ -156,7 +156,7 @@ cargo test --no-default-features --features qdrant
 | `PORQUE_CONSOLIDATION_ENABLED` | no | Background nightly/weekly jobs |
 | `PORQUE_ADMIN_ENABLED` | no | `/v1/admin/*` routes |
 | `CLICKHOUSE_URL` | no | Training log sink (with `clickhouse` feature) |
-| `PORQUE_GRAPHITI_URL` | no | Graphiti sidecar base URL (e.g. `http://127.0.0.1:8000`) |
+| `PORQUE_GRAPHITI_URL` | no | Graphiti sidecar base URL (e.g. `http://127.0.0.1:18000`) |
 | `PORQUE_GRAPHITI_MAX_FACTS` | no | Max graph facts in prompt (default `10`) |
 | `PORQUE_GRAPHITI_INGEST_ENABLED` | no | Post-turn Graphiti ingest (default on when URL set) |
 

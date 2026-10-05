@@ -82,7 +82,8 @@ services:
   graphiti:
     image: zepai/graphiti:latest
     ports:
-      - "127.0.0.1:8000:8000"
+      # Host 18000 avoids Cursor and other common :8000 listeners.
+      - "127.0.0.1:18000:8000"
     environment:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       NEO4J_URI: bolt://neo4j:7687

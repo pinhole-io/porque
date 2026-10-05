@@ -30,7 +30,7 @@ export QDRANT_COLLECTION ?= porque_mem
 export QDRANT_DIMS ?= 1536
 export PORQUE_TURNS_ENABLED ?= 1
 export PORQUE_BIND_ADDR ?= 127.0.0.1:8080
-export PORQUE_GRAPHITI_URL ?= http://127.0.0.1:8000
+export PORQUE_GRAPHITI_URL ?= http://127.0.0.1:18000
 
 .DEFAULT_GOAL := help
 
@@ -50,7 +50,7 @@ infra-up: ## Start Postgres, Redis, Qdrant, Neo4j, and Graphiti (.docker/)
 	@echo "  - Redis:       localhost:6379"
 	@echo "  - Qdrant:      gRPC localhost:6334, dashboard http://localhost:6333"
 	@echo "  - Neo4j:       browser http://localhost:7474 (bolt :7687)"
-	@echo "  - Graphiti:    http://localhost:8000 (needs OPENAI_API_KEY for ingest)"
+	@echo "  - Graphiti:    http://localhost:18000 (needs OPENAI_API_KEY for ingest)"
 
 infra-down: ## Stop dev infrastructure
 	@echo "${BLUE}Stopping Porque dev infrastructure...${NC}"
@@ -69,13 +69,13 @@ infra-reset: ## Stop infra and remove volumes (destructive)
 	@echo "${GREEN}✓ Infrastructure reset${NC}"
 
 wait-infra: infra-up ## Wait until Postgres, Redis, Qdrant, and Graphiti accept connections (up to 120s)
-	@echo "${BLUE}Waiting for Postgres (5432), Redis (6379), Qdrant (6334), Graphiti (8000)...${NC}"
+	@echo "${BLUE}Waiting for Postgres (5432), Redis (6379), Qdrant (6334), Graphiti (18000)...${NC}"
 	@services_ok() { \
 		timeout 1 bash -c 'echo >/dev/tcp/127.0.0.1/5432' 2>/dev/null \
 			&& timeout 1 bash -c 'echo >/dev/tcp/127.0.0.1/6379' 2>/dev/null \
 			&& timeout 1 bash -c 'echo >/dev/tcp/127.0.0.1/6334' 2>/dev/null \
 			&& curl --fail --silent --show-error http://127.0.0.1:6333/healthz >/dev/null \
-			&& curl --fail --silent --show-error http://127.0.0.1:8000/healthcheck >/dev/null; \
+			&& curl --fail --silent --show-error http://127.0.0.1:18000/healthcheck >/dev/null; \
 	}; \
 	if ! services_ok; then \
 		for i in $$(seq 1 120); do \

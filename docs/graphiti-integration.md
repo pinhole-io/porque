@@ -23,19 +23,19 @@ export OPENAI_API_KEY=sk-...   # required for Graphiti episode extraction
 make infra-up
 ```
 
-This starts Postgres, Redis, Qdrant, Neo4j (`:7474` / `:7687`), and Graphiti (`:8000`).
+This starts Postgres, Redis, Qdrant, Neo4j (`:7474` / `:7687`), and Graphiti (`:18000` on the host).
 
 Verify Graphiti:
 
 ```bash
-curl -s http://127.0.0.1:8000/healthcheck
+curl -s http://127.0.0.1:18000/healthcheck
 ```
 
 ## Configuration
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `PORQUE_GRAPHITI_URL` | unset | When set, enables HTTP client (e.g. `http://127.0.0.1:8000`) |
+| `PORQUE_GRAPHITI_URL` | unset | When set, enables HTTP client (e.g. `http://127.0.0.1:18000`) |
 | `PORQUE_GRAPHITI_MAX_FACTS` | `10` | Max facts injected into the turn prompt |
 | `PORQUE_GRAPHITI_INGEST_ENABLED` | `true` when URL set | Post-turn episode ingest |
 | `PORQUE_GRAPHITI_TIMEOUT_MS` | `5000` | Read / healthcheck timeout |
@@ -63,7 +63,7 @@ If Graphiti is configured but unhealthy, readiness returns `503`.
 Search (same shape Porque uses internally):
 
 ```bash
-curl -s -X POST http://127.0.0.1:8000/get-memory \
+curl -s -X POST http://127.0.0.1:18000/get-memory \
   -H 'Content-Type: application/json' \
   -d '{
     "group_id": "00000000-0000-0000-0000-000000000001",
@@ -78,7 +78,7 @@ curl -s -X POST http://127.0.0.1:8000/get-memory \
 Ingest:
 
 ```bash
-curl -s -X POST http://127.0.0.1:8000/messages \
+curl -s -X POST http://127.0.0.1:18000/messages \
   -H 'Content-Type: application/json' \
   -d '{
     "group_id": "00000000-0000-0000-0000-000000000001",
@@ -106,6 +106,6 @@ curl -s -X POST http://127.0.0.1:8000/messages \
 cargo test
 
 # Integration (requires make infra-up)
-export PORQUE_GRAPHITI_URL=http://127.0.0.1:8000
+export PORQUE_GRAPHITI_URL=http://127.0.0.1:18000
 cargo test --test graphiti_integration -- --ignored --nocapture
 ```

@@ -3,7 +3,7 @@
 //! ```bash
 //! cd projects/porque
 //! make infra-up
-//! export PORQUE_GRAPHITI_URL=http://127.0.0.1:8000
+//! export PORQUE_GRAPHITI_URL=http://127.0.0.1:18000
 //! cargo test --test graphiti_integration -- --ignored --nocapture
 //! ```
 
@@ -17,7 +17,7 @@ use uuid::Uuid;
 #[ignore = "requires Graphiti sidecar (make infra-up) and PORQUE_GRAPHITI_URL"]
 async fn graphiti_health_fetch_and_ingest_roundtrip() {
     let _ = std::env::var("PORQUE_GRAPHITI_URL")
-        .expect("set PORQUE_GRAPHITI_URL=http://127.0.0.1:8000");
+        .expect("set PORQUE_GRAPHITI_URL=http://127.0.0.1:18000");
 
     let config = PorqueConfig::from_env().expect("config");
     let client: Arc<dyn GraphContextSource> = build_graph_context(&config);
