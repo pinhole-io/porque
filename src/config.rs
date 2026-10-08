@@ -31,8 +31,8 @@ pub struct PorqueConfig {
     pub graphiti_ingest_timeout_ms: u64,
     pub typesafe_api_key: Option<String>,
     pub typesafe_base_url: Option<String>,
-    /// Empty means Jev is off. Default `typesafe:jev-latest` when a TypeSafe key exists.
-    pub jev_model: String,
+    /// Empty means System One is off. Default `typesafe:jev-latest` when a TypeSafe key exists.
+    pub system_one_model: String,
 }
 
 /// Non-sensitive behavior and model choices supplied by an external turn owner.
@@ -46,7 +46,7 @@ pub struct ExternalAgentOverrides {
     pub openai_model: String,
     pub embedding_model: String,
     pub embedder_kind: String,
-    pub jev_model: String,
+    pub system_one_model: String,
 }
 
 #[derive(Debug, Error)]
@@ -92,7 +92,7 @@ impl PorqueConfig {
             false,
             256,
         )?;
-        validate_bounded("PORQUE_JEV_MODEL", &overrides.jev_model, true, 256)?;
+        validate_bounded("PORQUE_SYSTEM_ONE_MODEL", &overrides.system_one_model, true, 256)?;
         if !matches!(overrides.embedder_kind.as_str(), "lexical" | "openai") {
             return Err(ConfigError::Invalid {
                 name: "PORQUE_EMBEDDER",
@@ -127,7 +127,7 @@ impl PorqueConfig {
         self.openai_model = overrides.openai_model;
         self.embedding_model = overrides.embedding_model;
         self.embedder_kind = overrides.embedder_kind;
-        self.jev_model = overrides.jev_model;
+        self.system_one_model = overrides.system_one_model;
         Ok(())
     }
 
@@ -170,7 +170,7 @@ impl PorqueConfig {
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());
-        let jev_model = env::var("PORQUE_JEV_MODEL")
+        let system_one_model = env::var("PORQUE_SYSTEM_ONE_MODEL")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -223,7 +223,7 @@ impl PorqueConfig {
                 .unwrap_or(15_000),
             typesafe_api_key,
             typesafe_base_url,
-            jev_model,
+            system_one_model,
         })
     }
 }
@@ -288,7 +288,7 @@ mod tests {
             graphiti_ingest_timeout_ms: 15_000,
             typesafe_api_key: Some("not-a-real-key".to_string()),
             typesafe_base_url: Some("https://typesafe.invalid".to_string()),
-            jev_model: "old-jev".to_string(),
+            system_one_model: "old-system-one".to_string(),
         };
         let result = config.apply_external_agent_overrides(ExternalAgentOverrides {
             consolidation_enabled: true,
@@ -299,7 +299,7 @@ mod tests {
             openai_model: "new-model".to_string(),
             embedding_model: "new-embedding".to_string(),
             embedder_kind: "openai".to_string(),
-            jev_model: "new-jev".to_string(),
+            system_one_model: "new-system-one".to_string(),
         });
 
         assert!(result.is_ok());
@@ -315,6 +315,6 @@ mod tests {
         assert_eq!(config.openai_model, "new-model");
         assert_eq!(config.embedding_model, "new-embedding");
         assert_eq!(config.embedder_kind, "openai");
-        assert_eq!(config.jev_model, "new-jev");
+        assert_eq!(config.system_one_model, "new-system-one");
     }
 }

@@ -94,7 +94,7 @@ pub struct MemoryRetriever {
     pub hints: Arc<dyn HotContextCache + Send + Sync>,
     pub warm: Option<Arc<dyn WarmPathBlobCache + Send + Sync>>,
     #[cfg(feature = "server")]
-    pub jev: Option<crate::llm::JevClient>,
+    pub system_one: Option<crate::llm::SystemOneClient>,
 }
 
 impl MemoryRetriever {
@@ -109,14 +109,14 @@ impl MemoryRetriever {
             hints,
             warm: None,
             #[cfg(feature = "server")]
-            jev: None,
+            system_one: None,
         }
     }
 
     #[cfg(feature = "server")]
     #[must_use]
-    pub fn with_jev(mut self, jev: Option<crate::llm::JevClient>) -> Self {
-        self.jev = jev;
+    pub fn with_system_one(mut self, system_one: Option<crate::llm::SystemOneClient>) -> Self {
+        self.system_one = system_one;
         self
     }
 
@@ -132,7 +132,7 @@ impl MemoryRetriever {
             hints,
             warm: Some(warm),
             #[cfg(feature = "server")]
-            jev: None,
+            system_one: None,
         }
     }
 
@@ -257,7 +257,7 @@ impl MemoryRetriever {
         )?;
 
         let cluster_winners = self
-            .pattern_cluster_jev_winners(query, &filtered_scored, &applies_overrides)
+            .pattern_cluster_system_one_winners(query, &filtered_scored, &applies_overrides)
             .await;
 
         let merged = reconcile_pattern_preferences_inner(
@@ -277,8 +277,8 @@ impl MemoryRetriever {
             .fetch_active_contradictions_touching_any(&contradiction_ids)
             .await?;
 
-        let jev_winners = self
-            .contradiction_jev_winners(query, &merged, &active_contradictions)
+        let system_one_winners = self
+            .contradiction_system_one_winners(query, &merged, &active_contradictions)
             .await;
 
         let merged = apply_contradiction_resolution(
@@ -287,10 +287,10 @@ impl MemoryRetriever {
             retrieval_query_id,
             session_id,
             &mut logs,
-            &jev_winners,
+            &system_one_winners,
         );
 
-        let merged = self.rerank_with_jev(query, merged).await;
+        let merged = self.rerank_with_system_one(query, merged).await;
         let budgeted = prioritize_within_budget(&merged, opts.max_budget_items);
 
         for sel in budgeted.iter() {
@@ -325,8 +325,8 @@ impl MemoryRetriever {
         memories: &[MemoryRecord],
     ) -> HashMap<Uuid, f32> {
         #[cfg(feature = "server")]
-        if let Some(jev) = &self.jev {
-            return judge_pattern_applies(jev, query, memories).await;
+        if let Some(system_one) = &self.system_one {
+            return judge_pattern_applies(system_one, query, memories).await;
         }
         let _ = (query, memories);
         HashMap::new()
@@ -335,50 +335,50 @@ impl MemoryRetriever {
     async fn explicit_voice(&self, query: &RetrievalQuery) -> Option<ExplicitVoice> {
         let heuristic = derive_explicit_voice(query);
         #[cfg(feature = "server")]
-        if let Some(jev) = &self.jev {
-            if let Some(voice) = judge_explicit_voice(jev, query).await {
+        if let Some(system_one) = &self.system_one {
+            if let Some(voice) = judge_explicit_voice(system_one, query).await {
                 return Some(voice);
             }
         }
         heuristic
     }
 
-    async fn pattern_cluster_jev_winners(
+    async fn pattern_cluster_system_one_winners(
         &self,
         query: &RetrievalQuery,
         ranked: &[ScoredMemory],
         applies_overrides: &HashMap<Uuid, f32>,
     ) -> HashMap<String, Uuid> {
         #[cfg(feature = "server")]
-        if let Some(jev) = &self.jev {
-            return judge_pattern_clusters(jev, query, ranked, applies_overrides).await;
+        if let Some(system_one) = &self.system_one {
+            return judge_pattern_clusters(system_one, query, ranked, applies_overrides).await;
         }
         let _ = (query, ranked, applies_overrides);
         HashMap::new()
     }
 
-    async fn rerank_with_jev(
+    async fn rerank_with_system_one(
         &self,
         query: &RetrievalQuery,
         items: Vec<ScoredMemory>,
     ) -> Vec<ScoredMemory> {
         #[cfg(feature = "server")]
-        if let Some(jev) = &self.jev {
-            return rerank_memories_jev(jev, query, items).await;
+        if let Some(system_one) = &self.system_one {
+            return rerank_memories_system_one(system_one, query, items).await;
         }
         let _ = query;
         items
     }
 
-    async fn contradiction_jev_winners(
+    async fn contradiction_system_one_winners(
         &self,
         query: &RetrievalQuery,
         scored: &[ScoredMemory],
         contradictions: &[ContradictionRecord],
     ) -> HashMap<Uuid, Uuid> {
         #[cfg(feature = "server")]
-        if let Some(jev) = &self.jev {
-            return judge_contradiction_winners(jev, query, scored, contradictions).await;
+        if let Some(system_one) = &self.system_one {
+            return judge_contradiction_winners(system_one, query, scored, contradictions).await;
         }
         let _ = (query, scored, contradictions);
         HashMap::new()
@@ -531,7 +531,7 @@ pub fn apply_active_contradiction_resolution(
     )
 }
 
-/// `jev_winners` maps contradiction id → winning memory id. Missing keys use
+/// `system_one_winners` maps contradiction id → winning memory id. Missing keys use
 /// [`pick_contradiction_winner_pair`].
 #[allow(clippy::too_many_arguments)]
 fn apply_contradiction_resolution(
@@ -540,7 +540,7 @@ fn apply_contradiction_resolution(
     retrieval_query_id: Uuid,
     session_id: Option<Uuid>,
     logs: &mut Vec<RetrievalLogEntry>,
-    jev_winners: &HashMap<Uuid, Uuid>,
+    system_one_winners: &HashMap<Uuid, Uuid>,
 ) -> Vec<ScoredMemory> {
     let mut c_sorted = contradictions.to_vec();
     c_sorted.sort_by_key(|c| c.id);
@@ -558,9 +558,9 @@ fn apply_contradiction_resolution(
                     .iter()
                     .find(|s| s.memory.id == c.memory_b_id)
                     .expect("memory_b in list");
-                let (winner_id, loser_id, source) = match jev_winners.get(&c.id).copied() {
-                    Some(id) if id == a.memory.id => (a.memory.id, b.memory.id, "jev"),
-                    Some(id) if id == b.memory.id => (b.memory.id, a.memory.id, "jev"),
+                let (winner_id, loser_id, source) = match system_one_winners.get(&c.id).copied() {
+                    Some(id) if id == a.memory.id => (a.memory.id, b.memory.id, "system_one"),
+                    Some(id) if id == b.memory.id => (b.memory.id, a.memory.id, "system_one"),
                     _ => {
                         let (winner, loser) = pick_contradiction_winner_pair(a, b);
                         (winner.memory.id, loser.memory.id, "relevance")
@@ -622,7 +622,7 @@ fn memory_line(memory: &MemoryRecord) -> String {
 
 #[cfg(feature = "server")]
 async fn judge_pattern_applies(
-    jev: &crate::llm::JevClient,
+    system_one: &crate::llm::SystemOneClient,
     query: &RetrievalQuery,
     memories: &[MemoryRecord],
 ) -> HashMap<Uuid, f32> {
@@ -661,12 +661,12 @@ async fn judge_pattern_applies(
         "patterns": pattern_json,
     });
     tracing::info!(
-        model = %jev.model(),
+        model = %system_one.model(),
         patterns = patterns.len(),
         "retrieval: pattern applies started"
     );
-    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
-    let Some(response) = jev.evaluate(request).await else {
+    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
+    let Some(response) = system_one.evaluate(request).await else {
         return HashMap::new();
     };
     let mut out = HashMap::new();
@@ -682,7 +682,7 @@ async fn judge_pattern_applies(
 
 #[cfg(feature = "server")]
 async fn judge_contradiction_winners(
-    jev: &crate::llm::JevClient,
+    system_one: &crate::llm::SystemOneClient,
     query: &RetrievalQuery,
     scored: &[ScoredMemory],
     contradictions: &[ContradictionRecord],
@@ -724,12 +724,12 @@ async fn judge_contradiction_winners(
         "pairs": pair_json,
     });
     tracing::info!(
-        model = %jev.model(),
+        model = %system_one.model(),
         pairs = pairs.len(),
         "retrieval: contradiction started"
     );
-    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
-    let Some(response) = jev.evaluate(request).await else {
+    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
+    let Some(response) = system_one.evaluate(request).await else {
         return HashMap::new();
     };
     let mut out = HashMap::new();
@@ -758,7 +758,7 @@ fn decay_from_rank(rank: usize) -> f32 {
 
 #[cfg(feature = "server")]
 async fn judge_explicit_voice(
-    jev: &crate::llm::JevClient,
+    system_one: &crate::llm::SystemOneClient,
     query: &RetrievalQuery,
 ) -> Option<ExplicitVoice> {
     use superglue::systemone::{choice_if_confident, Choice, Questions, SystemOneRequest};
@@ -778,9 +778,9 @@ async fn judge_explicit_voice(
             .as_deref()
             .map(|s| crate::llm::clip_state(s, 160)),
     });
-    tracing::info!(model = %jev.model(), "retrieval: voice started");
-    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
-    let response = jev.evaluate(request).await?;
+    tracing::info!(model = %system_one.model(), "retrieval: voice started");
+    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
+    let response = system_one.evaluate(request).await?;
     let choice = choice_if_confident(response.answer("voice")?, crate::llm::CHOICE_MIN_CONFIDENCE)?;
     tracing::info!(choice, "retrieval: voice finished");
     match choice {
@@ -792,7 +792,7 @@ async fn judge_explicit_voice(
 
 #[cfg(feature = "server")]
 async fn judge_pattern_clusters(
-    jev: &crate::llm::JevClient,
+    system_one: &crate::llm::SystemOneClient,
     query: &RetrievalQuery,
     ranked: &[ScoredMemory],
     applies_overrides: &HashMap<Uuid, f32>,
@@ -845,12 +845,12 @@ async fn judge_pattern_clusters(
         "clusters": cluster_json,
     });
     tracing::info!(
-        model = %jev.model(),
+        model = %system_one.model(),
         clusters = close.len(),
         "retrieval: pattern cluster started"
     );
-    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
-    let Some(response) = jev.evaluate(request).await else {
+    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
+    let Some(response) = system_one.evaluate(request).await else {
         return HashMap::new();
     };
     let mut out = HashMap::new();
@@ -873,8 +873,8 @@ async fn judge_pattern_clusters(
 }
 
 #[cfg(feature = "server")]
-async fn rerank_memories_jev(
-    jev: &crate::llm::JevClient,
+async fn rerank_memories_system_one(
+    system_one: &crate::llm::SystemOneClient,
     query: &RetrievalQuery,
     mut items: Vec<ScoredMemory>,
 ) -> Vec<ScoredMemory> {
@@ -913,12 +913,12 @@ async fn rerank_memories_jev(
         "memories": mem_json,
     });
     tracing::info!(
-        model = %jev.model(),
+        model = %system_one.model(),
         candidates = cap,
         "retrieval: rerank started"
     );
-    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
-    let Some(response) = jev.evaluate(request).await else {
+    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
+    let Some(response) = system_one.evaluate(request).await else {
         return items;
     };
     for sm in items.iter_mut().take(cap) {
@@ -1179,14 +1179,14 @@ fn filter_and_precursor_logs(
                 }
             }
             MemoryType::Pattern => {
-                let jev = applies_overrides.contains_key(&memory.id);
+                let system_one = applies_overrides.contains_key(&memory.id);
                 let ctx = applies_score_with_overrides(memory, query, applies_overrides);
-                let cutoff = if jev {
+                let cutoff = if system_one {
                     PATTERN_NOUL_CUTOFF
                 } else {
                     PATTERN_MATCH_CUTOFF
                 };
-                if ctx < cutoff && (jev || memory.applies_when.is_some()) {
+                if ctx < cutoff && (system_one || memory.applies_when.is_some()) {
                     logs.push(RetrievalLogEntry {
                         retrieval_query_id,
                         session_id,
@@ -1194,7 +1194,7 @@ fn filter_and_precursor_logs(
                         action: "filtered_pattern_context".into(),
                         scores_json: serde_json::json!({
                             "match": ctx,
-                            "source": if jev { "jev" } else { "match_score" },
+                            "source": if system_one { "system_one" } else { "match_score" },
                         }),
                     });
                     continue;
@@ -1746,7 +1746,7 @@ mod tests {
     }
 
     #[test]
-    fn filter_drops_pattern_when_jev_noul_low() {
+    fn filter_drops_pattern_when_system_one_noul_low() {
         let id = Uuid::new_v4();
         let mut memory = stub_memory(id, MemoryType::Pattern, MemoryState::Stable);
         memory.applies_when = Some(crate::memory::ContextCondition {
@@ -1774,7 +1774,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_uses_jev_winner_over_relevance() {
+    fn apply_uses_system_one_winner_over_relevance() {
         let qa = stub_memory(Uuid::new_v4(), MemoryType::Fact, MemoryState::Stable);
         let qb = stub_memory(Uuid::new_v4(), MemoryType::Fact, MemoryState::Stable);
         let sm_a = ScoredMemory {
@@ -1810,7 +1810,7 @@ mod tests {
         );
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].memory.id, qb.id);
-        assert_eq!(logs[0].scores_json["source"], "jev");
+        assert_eq!(logs[0].scores_json["source"], "system_one");
     }
 
     fn stub_memory(id: Uuid, memory_type: MemoryType, state: MemoryState) -> MemoryRecord {
@@ -1837,9 +1837,9 @@ mod tests {
     }
 
     #[cfg(feature = "server")]
-    mod jev {
+    mod system_one {
         use super::*;
-        use crate::llm::jev::test_client_for;
+        use crate::llm::system_one::test_client_for;
         use serde_json::json;
         use std::time::Duration;
         use wiremock::matchers::{method, path};
@@ -1894,9 +1894,9 @@ mod tests {
                 )
                 .mount(&server)
                 .await;
-            let jev = test_client_for(&server.uri());
+            let system_one = test_client_for(&server.uri());
             let scores =
-                judge_pattern_applies(&jev, &stub_retrieval_query(), &[memory.clone()]).await;
+                judge_pattern_applies(&system_one, &stub_retrieval_query(), &[memory.clone()]).await;
             assert_eq!(scores.get(&id).copied().unwrap(), 0.1);
             let (out, _) = filter_and_precursor_logs(
                 &stub_retrieval_query(),
@@ -1930,11 +1930,11 @@ mod tests {
                 })))
                 .mount(&server)
                 .await;
-            let jev = test_client_for(&server.uri());
+            let system_one = test_client_for(&server.uri());
             let mut query = stub_retrieval_query();
             query.mode = Some("execution".into());
             query.embedding_source_text = "deploy the fix".into();
-            let scores = judge_pattern_applies(&jev, &query, &[memory.clone()]).await;
+            let scores = judge_pattern_applies(&system_one, &query, &[memory.clone()]).await;
             assert!(scores.is_empty());
             let (out, _) = filter_and_precursor_logs(
                 &query,
@@ -1986,9 +1986,9 @@ mod tests {
                 )])))
                 .mount(&server)
                 .await;
-            let jev = test_client_for(&server.uri());
+            let system_one = test_client_for(&server.uri());
             let winners =
-                judge_contradiction_winners(&jev, &stub_retrieval_query(), &[sm_a, sm_b], &[c])
+                judge_contradiction_winners(&system_one, &stub_retrieval_query(), &[sm_a, sm_b], &[c])
                     .await;
             assert_eq!(winners.values().next().copied(), Some(qb.id));
         }
@@ -2028,9 +2028,9 @@ mod tests {
                 )])))
                 .mount(&server)
                 .await;
-            let jev = test_client_for(&server.uri());
+            let system_one = test_client_for(&server.uri());
             let winners = judge_contradiction_winners(
-                &jev,
+                &system_one,
                 &stub_retrieval_query(),
                 &[sm_a.clone(), sm_b.clone()],
                 &[c.clone()],
@@ -2088,9 +2088,9 @@ mod tests {
                 )
                 .mount(&server)
                 .await;
-            let jev = test_client_for(&server.uri()).with_timeout(Duration::from_millis(40));
+            let system_one = test_client_for(&server.uri()).with_timeout(Duration::from_millis(40));
             let winners =
-                judge_contradiction_winners(&jev, &stub_retrieval_query(), &[sm_a, sm_b], &[c])
+                judge_contradiction_winners(&system_one, &stub_retrieval_query(), &[sm_a, sm_b], &[c])
                     .await;
             assert!(winners.is_empty());
         }
@@ -2106,8 +2106,8 @@ mod tests {
                 )
                 .mount(&server)
                 .await;
-            let jev = test_client_for(&server.uri());
-            let voice = judge_explicit_voice(&jev, &stub_retrieval_query()).await;
+            let system_one = test_client_for(&server.uri());
+            let voice = judge_explicit_voice(&system_one, &stub_retrieval_query()).await;
             assert_eq!(voice, Some(ExplicitVoice::Concise));
         }
 
@@ -2139,9 +2139,9 @@ mod tests {
                 )])))
                 .mount(&server)
                 .await;
-            let jev = test_client_for(&server.uri());
+            let system_one = test_client_for(&server.uri());
             let winners =
-                judge_pattern_clusters(&jev, &query, &[sm1.clone(), sm2.clone()], &HashMap::new())
+                judge_pattern_clusters(&system_one, &query, &[sm1.clone(), sm2.clone()], &HashMap::new())
                     .await;
             assert_eq!(winners.get(&key).copied(), Some(second.id));
             let mut logs = vec![];
@@ -2188,8 +2188,8 @@ mod tests {
                 })))
                 .mount(&server)
                 .await;
-            let jev = test_client_for(&server.uri());
-            let out = rerank_memories_jev(&jev, &stub_retrieval_query(), vec![sm]).await;
+            let system_one = test_client_for(&server.uri());
+            let out = rerank_memories_system_one(&system_one, &stub_retrieval_query(), vec![sm]).await;
             assert!((out[0].relevance - 1.0).abs() < f32::EPSILON);
         }
     }

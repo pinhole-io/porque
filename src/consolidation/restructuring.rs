@@ -32,7 +32,7 @@ fn in_gray_band(correction_rate: f64, contradiction_density: f64) -> bool {
 
 #[cfg(feature = "server")]
 async fn domain_state_label(correction_rate: f64, contradiction_density: f64) -> &'static str {
-    use crate::llm::JevClient;
+    use crate::llm::SystemOneClient;
     use superglue::providers::{ProviderCredentials, ProviderId};
 
     let threshold = threshold_domain_state(correction_rate, contradiction_density);
@@ -43,15 +43,15 @@ async fn domain_state_label(correction_rate: f64, contradiction_density: f64) ->
     if !creds.has_key(ProviderId::TypeSafe) {
         return threshold;
     }
-    let Some(jev) = JevClient::from_parts(creds, "typesafe:jev-latest") else {
+    let Some(system_one) = SystemOneClient::from_parts(creds, "typesafe:jev-latest") else {
         return threshold;
     };
-    domain_state_from_jev(&jev, correction_rate, contradiction_density, threshold).await
+    domain_state_from_system_one(&system_one, correction_rate, contradiction_density, threshold).await
 }
 
 #[cfg(feature = "server")]
-async fn domain_state_from_jev(
-    jev: &crate::llm::JevClient,
+async fn domain_state_from_system_one(
+    system_one: &crate::llm::SystemOneClient,
     correction_rate: f64,
     contradiction_density: f64,
     threshold: &'static str,
@@ -74,8 +74,8 @@ async fn domain_state_from_jev(
         "contradiction_density": contradiction_density,
         "threshold_label": threshold,
     });
-    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
-    let Some(response) = jev.evaluate(request).await else {
+    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
+    let Some(response) = system_one.evaluate(request).await else {
         return threshold;
     };
     match response
@@ -175,9 +175,9 @@ mod tests {
     }
 
     #[cfg(feature = "server")]
-    mod jev {
+    mod system_one {
         use super::*;
-        use crate::llm::jev::test_client_for;
+        use crate::llm::system_one::test_client_for;
         use serde_json::json;
         use std::time::Duration;
         use wiremock::matchers::{method, path};
@@ -208,8 +208,8 @@ mod tests {
                 )
                 .mount(&server)
                 .await;
-            let jev = test_client_for(&server.uri());
-            let label = domain_state_from_jev(&jev, 0.10, 0.0, "stable").await;
+            let system_one = test_client_for(&server.uri());
+            let label = domain_state_from_system_one(&system_one, 0.10, 0.0, "stable").await;
             assert_eq!(label, "contested");
         }
 
@@ -225,8 +225,8 @@ mod tests {
                 )
                 .mount(&server)
                 .await;
-            let jev = test_client_for(&server.uri()).with_timeout(Duration::from_millis(40));
-            let label = domain_state_from_jev(&jev, 0.10, 0.0, "stable").await;
+            let system_one = test_client_for(&server.uri()).with_timeout(Duration::from_millis(40));
+            let label = domain_state_from_system_one(&system_one, 0.10, 0.0, "stable").await;
             assert_eq!(label, "stable");
         }
     }

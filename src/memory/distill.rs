@@ -215,17 +215,17 @@ fn is_valid_distillation(d: &TurnDistillation) -> bool {
     !d.summary.trim().is_empty() && !is_transcript_like(&d.summary)
 }
 
-/// Return false only when Jev is confident this turn is not worth storing.
+/// Return false only when System One is confident this turn is not worth storing.
 #[cfg(feature = "server")]
 pub async fn distill_should_persist(
-    jev: Option<&crate::llm::JevClient>,
+    system_one: Option<&crate::llm::SystemOneClient>,
     input: &str,
     response: &str,
 ) -> bool {
     use crate::llm::clip_state;
     use superglue::systemone::{Noul, Questions, SystemOneRequest};
 
-    let Some(jev) = jev else {
+    let Some(system_one) = system_one else {
         return true;
     };
     let mut questions = Questions::new();
@@ -241,9 +241,9 @@ pub async fn distill_should_persist(
         clip_state(input, 800),
         clip_state(response, 800)
     );
-    tracing::info!(model = %jev.model(), "distill: worth-store started");
-    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
-    match jev.evaluate(request).await {
+    tracing::info!(model = %system_one.model(), "distill: worth-store started");
+    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
+    match system_one.evaluate(request).await {
         Some(response) => {
             let skip = response
                 .answer("worth_storing")
@@ -257,20 +257,20 @@ pub async fn distill_should_persist(
 }
 
 #[cfg(not(feature = "server"))]
-pub async fn distill_should_persist(_jev: Option<()>, _input: &str, _response: &str) -> bool {
+pub async fn distill_should_persist(_system_one: Option<()>, _input: &str, _response: &str) -> bool {
     true
 }
 
-/// Facts Jev is confident are durable. Empty set means keep all (Jev off or failed).
+/// Facts System One is confident are durable. Empty set means keep all (System One off or failed).
 #[cfg(feature = "server")]
 pub async fn facts_should_persist(
-    jev: Option<&crate::llm::JevClient>,
+    system_one: Option<&crate::llm::SystemOneClient>,
     facts: &[DistilledFact],
 ) -> Option<Vec<bool>> {
     use crate::llm::clip_state;
     use superglue::systemone::{Noul, Questions, SystemOneRequest};
 
-    let jev = jev?;
+    let system_one = system_one?;
     if facts.is_empty() {
         return Some(Vec::new());
     }
@@ -292,9 +292,9 @@ pub async fn facts_should_persist(
         }));
     }
     let request = SystemOneRequest::new(serde_json::json!({ "facts": fact_json }), questions)
-        .with_model(jev.model());
-    tracing::info!(model = %jev.model(), facts = facts.len(), "distill: facts started");
-    let response = jev.evaluate(request).await?;
+        .with_model(system_one.model());
+    tracing::info!(model = %system_one.model(), facts = facts.len(), "distill: facts started");
+    let response = system_one.evaluate(request).await?;
     let mut keep = Vec::with_capacity(facts.len());
     for i in 0..facts.len() {
         let key = format!("fact:{i}");
@@ -306,22 +306,22 @@ pub async fn facts_should_persist(
 }
 
 #[cfg(not(feature = "server"))]
-pub async fn facts_should_persist(_jev: Option<()>, facts: &[DistilledFact]) -> Option<Vec<bool>> {
+pub async fn facts_should_persist(_system_one: Option<()>, facts: &[DistilledFact]) -> Option<Vec<bool>> {
     let _ = facts;
     None
 }
 
-/// True when Jev is confident `fact` restates `existing`.
+/// True when System One is confident `fact` restates `existing`.
 #[cfg(feature = "server")]
 pub async fn fact_is_near_duplicate(
-    jev: Option<&crate::llm::JevClient>,
+    system_one: Option<&crate::llm::SystemOneClient>,
     fact: &DistilledFact,
     existing_content: &str,
 ) -> bool {
     use crate::llm::clip_state;
     use superglue::systemone::{Noul, Questions, SystemOneRequest};
 
-    let Some(jev) = jev else {
+    let Some(system_one) = system_one else {
         return false;
     };
     let mut questions = Questions::new();
@@ -336,8 +336,8 @@ pub async fn fact_is_near_duplicate(
         "new": clip_state(&fact.content, 240),
         "existing": clip_state(existing_content, 240),
     });
-    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
-    match jev.evaluate(request).await {
+    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
+    match system_one.evaluate(request).await {
         Some(response) => response
             .answer("same")
             .and_then(|a| a.noul())
@@ -348,7 +348,7 @@ pub async fn fact_is_near_duplicate(
 
 #[cfg(not(feature = "server"))]
 pub async fn fact_is_near_duplicate(
-    _jev: Option<()>,
+    _system_one: Option<()>,
     _fact: &DistilledFact,
     _existing: &str,
 ) -> bool {
@@ -723,9 +723,9 @@ mod tests {
     }
 
     #[cfg(feature = "server")]
-    mod jev {
+    mod system_one {
         use super::*;
-        use crate::llm::jev::test_client_for;
+        use crate::llm::system_one::test_client_for;
         use serde_json::json;
         use std::time::Duration;
         use wiremock::matchers::{method, path};
@@ -747,8 +747,8 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_json(noul_body(0.1)))
                 .mount(&server)
                 .await;
-            let jev = test_client_for(&server.uri());
-            assert!(!distill_should_persist(Some(&jev), "hi", "hello").await);
+            let system_one = test_client_for(&server.uri());
+            assert!(!distill_should_persist(Some(&system_one), "hi", "hello").await);
         }
 
         #[tokio::test]
@@ -761,8 +761,8 @@ mod tests {
                 })))
                 .mount(&server)
                 .await;
-            let jev = test_client_for(&server.uri());
-            assert!(distill_should_persist(Some(&jev), "remember this", "ok").await);
+            let system_one = test_client_for(&server.uri());
+            assert!(distill_should_persist(Some(&system_one), "remember this", "ok").await);
         }
 
         #[tokio::test]
@@ -777,8 +777,8 @@ mod tests {
                 )
                 .mount(&server)
                 .await;
-            let jev = test_client_for(&server.uri()).with_timeout(Duration::from_millis(40));
-            assert!(distill_should_persist(Some(&jev), "remember this", "ok").await);
+            let system_one = test_client_for(&server.uri()).with_timeout(Duration::from_millis(40));
+            assert!(distill_should_persist(Some(&system_one), "remember this", "ok").await);
         }
 
         fn fact(content: &str) -> DistilledFact {
@@ -814,8 +814,8 @@ mod tests {
                 )
                 .mount(&server)
                 .await;
-            let jev = test_client_for(&server.uri());
-            let keep = facts_should_persist(Some(&jev), &[fact("hi"), fact("uses rust")]).await;
+            let system_one = test_client_for(&server.uri());
+            let keep = facts_should_persist(Some(&system_one), &[fact("hi"), fact("uses rust")]).await;
             assert_eq!(keep, Some(vec![false, true]));
         }
 
@@ -829,8 +829,8 @@ mod tests {
                 })))
                 .mount(&server)
                 .await;
-            let jev = test_client_for(&server.uri());
-            let keep = facts_should_persist(Some(&jev), &[fact("uses rust")]).await;
+            let system_one = test_client_for(&server.uri());
+            let keep = facts_should_persist(Some(&system_one), &[fact("uses rust")]).await;
             assert!(keep.is_none());
         }
 
@@ -846,8 +846,8 @@ mod tests {
                 })))
                 .mount(&server)
                 .await;
-            let jev = test_client_for(&server.uri());
-            assert!(fact_is_near_duplicate(Some(&jev), &fact("prefers rust"), "likes rust").await);
+            let system_one = test_client_for(&server.uri());
+            assert!(fact_is_near_duplicate(Some(&system_one), &fact("prefers rust"), "likes rust").await);
         }
 
         #[tokio::test]
@@ -860,8 +860,8 @@ mod tests {
                 })))
                 .mount(&server)
                 .await;
-            let jev = test_client_for(&server.uri());
-            assert!(!fact_is_near_duplicate(Some(&jev), &fact("prefers rust"), "likes rust").await);
+            let system_one = test_client_for(&server.uri());
+            assert!(!fact_is_near_duplicate(Some(&system_one), &fact("prefers rust"), "likes rust").await);
         }
     }
 }

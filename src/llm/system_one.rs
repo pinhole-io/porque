@@ -12,32 +12,32 @@ use crate::config::PorqueConfig;
 pub const CHOICE_MIN_CONFIDENCE: f64 = 0.6;
 /// Noul at or above this is a confident yes.
 pub const NOUL_YES: f64 = 0.5;
-/// Wall-clock budget for one Jev call on the turn path.
-pub const JEV_TIMEOUT: Duration = Duration::from_millis(400);
+/// Wall-clock budget for one System One call on the turn path.
+pub const SYSTEM_ONE_TIMEOUT: Duration = Duration::from_millis(400);
 
 const STATE_SNIPPET_CHARS: usize = 240;
 
-/// Shared System One wrapper. Missing key or a non-Jev model yields `None`.
+/// Shared System One wrapper. Missing key or a non–System One model yields `None`.
 #[derive(Clone)]
-pub struct JevClient {
+pub struct SystemOneClient {
     http: HttpClient,
     credentials: ProviderCredentials,
     model: String,
     timeout: Duration,
 }
 
-impl JevClient {
-    /// Build a client from validated config. Returns `None` when Jev is off.
+impl SystemOneClient {
+    /// Build a client from validated config. Returns `None` when System One is off.
     #[must_use]
     pub fn from_config(config: &PorqueConfig) -> Option<Self> {
         let key = config.typesafe_api_key.as_deref()?.trim();
         if key.is_empty() {
             return None;
         }
-        if config.jev_model.trim().is_empty() {
+        if config.system_one_model.trim().is_empty() {
             return None;
         }
-        if !parse_model_ref(&config.jev_model)
+        if !parse_model_ref(&config.system_one_model)
             .provider
             .uses_system_one()
         {
@@ -50,7 +50,7 @@ impl JevClient {
                 credentials.insert_base_url(ProviderId::TypeSafe, url.trim());
             }
         }
-        Self::from_parts(credentials, config.jev_model.clone())
+        Self::from_parts(credentials, config.system_one_model.clone())
     }
 
     /// Build a client from already-resolved credentials.
@@ -72,7 +72,7 @@ impl JevClient {
             http,
             credentials,
             model,
-            timeout: JEV_TIMEOUT,
+            timeout: SYSTEM_ONE_TIMEOUT,
         })
     }
 
@@ -101,7 +101,7 @@ impl JevClient {
         tracing::info!(
             model = %self.model,
             questions,
-            "porque jev started"
+            "porque system_one started"
         );
         let work = system_one(&self.http, &self.credentials, request);
         match tokio::time::timeout(self.timeout, work).await {
@@ -109,16 +109,16 @@ impl JevClient {
                 tracing::info!(
                     model = %response.model,
                     answers = response.answers.len(),
-                    "porque jev finished"
+                    "porque system_one finished"
                 );
                 Some(response)
             }
             Ok(Err(err)) => {
-                tracing::warn!(error = %err, "porque jev failed");
+                tracing::warn!(error = %err, "porque system_one failed");
                 None
             }
             Err(_) => {
-                tracing::warn!("porque jev timed out");
+                tracing::warn!("porque system_one timed out");
                 None
             }
         }
@@ -141,7 +141,7 @@ pub fn clip_state(text: &str, max: usize) -> String {
 }
 
 #[cfg(test)]
-pub fn test_client_for(base_url: &str) -> JevClient {
+pub fn test_client_for(base_url: &str) -> SystemOneClient {
     use superglue::http::RetryPolicy;
 
     let mut credentials = ProviderCredentials::new();
@@ -155,8 +155,8 @@ pub fn test_client_for(base_url: &str) -> JevClient {
         ..ClientConfig::default()
     })
     .expect("http");
-    JevClient::from_parts(credentials, "typesafe:jev-latest")
-        .expect("jev client")
+    SystemOneClient::from_parts(credentials, "typesafe:jev-latest")
+        .expect("system_one client")
         .with_http(http)
         .with_timeout(Duration::from_millis(200))
 }
@@ -168,14 +168,14 @@ mod tests {
     #[test]
     fn from_config_requires_typesafe_key_and_model() {
         let mut config = empty_config();
-        config.jev_model = "typesafe:jev-latest".into();
-        assert!(JevClient::from_config(&config).is_none());
+        config.system_one_model = "typesafe:jev-latest".into();
+        assert!(SystemOneClient::from_config(&config).is_none());
 
         config.typesafe_api_key = Some("ts-test".into());
-        assert!(JevClient::from_config(&config).is_some());
+        assert!(SystemOneClient::from_config(&config).is_some());
 
-        config.jev_model = "openai:gpt-4o-mini".into();
-        assert!(JevClient::from_config(&config).is_none());
+        config.system_one_model = "openai:gpt-4o-mini".into();
+        assert!(SystemOneClient::from_config(&config).is_none());
     }
 
     #[test]
@@ -183,9 +183,9 @@ mod tests {
         use std::sync::Arc;
 
         let mut config = empty_config();
-        config.jev_model = "typesafe:jev-latest".into();
+        config.system_one_model = "typesafe:jev-latest".into();
         config.typesafe_api_key = Some("ts-test".into());
-        let client = JevClient::from_config(&config).expect("jev");
+        let client = SystemOneClient::from_config(&config).expect("system_one");
         let registry = client
             .http
             .config
@@ -225,7 +225,7 @@ mod tests {
             graphiti_ingest_timeout_ms: 15_000,
             typesafe_api_key: None,
             typesafe_base_url: None,
-            jev_model: String::new(),
+            system_one_model: String::new(),
         }
     }
 }

@@ -1,8 +1,8 @@
 //! superglue-backed LLM completion for turns.
 
-pub mod jev;
+pub mod system_one;
 
-pub use jev::{clip_state, JevClient, CHOICE_MIN_CONFIDENCE, JEV_TIMEOUT, NOUL_YES};
+pub use system_one::{clip_state, SystemOneClient, CHOICE_MIN_CONFIDENCE, SYSTEM_ONE_TIMEOUT, NOUL_YES};
 
 use superglue::chat::{complete_with_tools, ChatOptions, CompletionOutcome};
 use superglue::guardrails::GuardrailRegistry;

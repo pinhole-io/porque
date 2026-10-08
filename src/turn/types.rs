@@ -26,7 +26,7 @@ impl ConversationMode {
         }
     }
 
-    /// Parse a Jev choice or stored mode string.
+    /// Parse a System One choice or stored mode string.
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {

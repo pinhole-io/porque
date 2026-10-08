@@ -84,7 +84,7 @@ pub fn spawn_ingest(
     );
 }
 
-/// Ingest after an optional Jev gate. Timeout or error still ingests.
+/// Ingest after an optional System One gate. Timeout or error still ingests.
 pub fn maybe_spawn_ingest(
     client: Arc<dyn GraphContextSource>,
     group_id: String,
@@ -92,10 +92,10 @@ pub fn maybe_spawn_ingest(
     user_input: String,
     assistant_response: String,
     timestamp: DateTime<Utc>,
-    jev: Option<crate::llm::JevClient>,
+    system_one: Option<crate::llm::SystemOneClient>,
 ) {
     tokio::spawn(async move {
-        if !graphiti_should_ingest(jev.as_ref(), &user_input, &assistant_response).await {
+        if !graphiti_should_ingest(system_one.as_ref(), &user_input, &assistant_response).await {
             tracing::info!(%turn_id, "graphiti: ingest skipped");
             return;
         }
@@ -113,14 +113,14 @@ pub fn maybe_spawn_ingest(
 
 #[cfg(feature = "server")]
 async fn graphiti_should_ingest(
-    jev: Option<&crate::llm::JevClient>,
+    system_one: Option<&crate::llm::SystemOneClient>,
     input: &str,
     response: &str,
 ) -> bool {
     use crate::llm::clip_state;
     use superglue::systemone::{Noul, Questions, SystemOneRequest};
 
-    let Some(jev) = jev else {
+    let Some(system_one) = system_one else {
         return true;
     };
     let mut questions = Questions::new();
@@ -136,8 +136,8 @@ async fn graphiti_should_ingest(
         clip_state(input, 400),
         clip_state(response, 400)
     );
-    let request = SystemOneRequest::new(state, questions).with_model(jev.model());
-    match jev.evaluate(request).await {
+    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
+    match system_one.evaluate(request).await {
         Some(response) => response
             .answer("ingest")
             .and_then(|a| a.noul())
@@ -149,7 +149,7 @@ async fn graphiti_should_ingest(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::jev::test_client_for;
+    use crate::llm::system_one::test_client_for;
     use serde_json::json;
     use std::time::Duration;
     use wiremock::matchers::{method, path};
@@ -164,7 +164,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_jev_ingests() {
+    async fn missing_system_one_ingests() {
         assert!(graphiti_should_ingest(None, "hi", "hello").await);
     }
 
@@ -176,8 +176,8 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(noul_body(0.1)))
             .mount(&server)
             .await;
-        let jev = test_client_for(&server.uri());
-        assert!(!graphiti_should_ingest(Some(&jev), "hi", "hello").await);
+        let system_one = test_client_for(&server.uri());
+        assert!(!graphiti_should_ingest(Some(&system_one), "hi", "hello").await);
     }
 
     #[tokio::test]
@@ -192,7 +192,7 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let jev = test_client_for(&server.uri()).with_timeout(Duration::from_millis(40));
-        assert!(graphiti_should_ingest(Some(&jev), "ship Project X", "ok").await);
+        let system_one = test_client_for(&server.uri()).with_timeout(Duration::from_millis(40));
+        assert!(graphiti_should_ingest(Some(&system_one), "ship Project X", "ok").await);
     }
 }

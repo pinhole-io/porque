@@ -12,14 +12,14 @@ use crate::embedder::PorqueEmbedder;
 use crate::graphiti::{
     format_graph_context_markdown, maybe_spawn_ingest, messages_for_turn, GraphContextSource,
 };
-use crate::llm::{JevClient, LlmClient};
+use crate::llm::{SystemOneClient, LlmClient};
 use crate::memory::{
     distill_should_persist, distill_turn_with_fallback, fact_is_near_duplicate,
     facts_should_persist, lexical_overlap, DistilledFact, DistilledPattern, MemoryRetriever,
     MemoryType, RetrievalOutput, RetrievalQuery, RetrieveOpts, TurnDistillation,
 };
 use crate::personality::{
-    assemble, assemble_dynamic, detect_mode_with_jev, restructuring_supplement_md,
+    assemble, assemble_dynamic, detect_mode_with_system_one, restructuring_supplement_md,
     PromptHarnessInput,
 };
 use crate::storage::{
@@ -57,7 +57,7 @@ pub struct TurnEngine {
     warm_cache: Option<Arc<dyn WarmPathBlobCache>>,
     embedder: Arc<dyn PorqueEmbedder>,
     llm: Option<LlmClient>,
-    jev: Option<JevClient>,
+    system_one: Option<SystemOneClient>,
     graph_context: Arc<dyn GraphContextSource>,
 }
 
@@ -74,7 +74,7 @@ impl TurnEngine {
         llm: Option<LlmClient>,
         graph_context: Arc<dyn GraphContextSource>,
     ) -> Self {
-        let jev = JevClient::from_config(&config);
+        let system_one = SystemOneClient::from_config(&config);
         Self {
             config,
             turn_store,
@@ -84,7 +84,7 @@ impl TurnEngine {
             warm_cache,
             embedder,
             llm,
-            jev,
+            system_one,
             graph_context,
         }
     }
@@ -145,7 +145,7 @@ impl TurnEngine {
 
         let retrieval_query_id = Uuid::new_v4();
         let (mode_result, query_vector) = tokio::join!(
-            detect_mode_with_jev(input, modality, self.jev.as_ref()),
+            detect_mode_with_system_one(input, modality, self.system_one.as_ref()),
             self.embedder.embed(input)
         );
         let query_vector = query_vector?;
@@ -283,7 +283,7 @@ impl TurnEngine {
                 input.to_string(),
                 response.to_string(),
                 turn.created_at,
-                self.jev.clone(),
+                self.system_one.clone(),
             );
         }
 
@@ -320,7 +320,7 @@ impl TurnEngine {
                 self.hot_cache.clone(),
             )
         };
-        retriever.with_jev(self.jev.clone())
+        retriever.with_system_one(self.system_one.clone())
     }
 
     async fn fetch_recent_turns(&self, session_id: Uuid) -> Result<Vec<TurnRecord>, PorqueError> {
@@ -365,7 +365,7 @@ impl TurnEngine {
 
         let retrieval_query_id = Uuid::new_v4();
         let (mode_result, query_vector) = tokio::join!(
-            detect_mode_with_jev(&req.input, &req.modality, self.jev.as_ref()),
+            detect_mode_with_system_one(&req.input, &req.modality, self.system_one.as_ref()),
             self.embedder.embed(&req.input)
         );
         let query_vector = query_vector?;
@@ -513,7 +513,7 @@ impl TurnEngine {
                 req.input.clone(),
                 response.clone(),
                 turn.created_at,
-                self.jev.clone(),
+                self.system_one.clone(),
             );
         }
 
@@ -548,7 +548,7 @@ impl TurnEngine {
         turn: &TurnRecord,
         response: &str,
     ) -> Result<(), PorqueError> {
-        if !distill_should_persist(self.jev.as_ref(), &turn.input, response).await {
+        if !distill_should_persist(self.system_one.as_ref(), &turn.input, response).await {
             tracing::info!(turn_id = %turn.id, "distill: skipped persist");
             return Ok(());
         }
@@ -590,7 +590,7 @@ impl TurnEngine {
         )
         .await?;
 
-        let keep = facts_should_persist(self.jev.as_ref(), &distilled.facts).await;
+        let keep = facts_should_persist(self.system_one.as_ref(), &distilled.facts).await;
         for (i, fact) in distilled.facts.iter().enumerate() {
             if keep
                 .as_ref()
@@ -644,7 +644,7 @@ impl TurnEngine {
                     .unwrap_or(std::cmp::Ordering::Equal)
             }) {
                 if lexical_overlap(&fact.content, content) >= 0.25
-                    && fact_is_near_duplicate(self.jev.as_ref(), fact, content).await
+                    && fact_is_near_duplicate(self.system_one.as_ref(), fact, content).await
                 {
                     tracing::info!(turn_id = %turn.id, "distill: skipped near-duplicate fact");
                     return Ok(());
