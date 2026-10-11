@@ -92,7 +92,12 @@ impl PorqueConfig {
             false,
             256,
         )?;
-        validate_bounded("PORQUE_SYSTEM_ONE_MODEL", &overrides.system_one_model, true, 256)?;
+        validate_bounded(
+            "PORQUE_SYSTEM_ONE_MODEL",
+            &overrides.system_one_model,
+            true,
+            256,
+        )?;
         if !matches!(overrides.embedder_kind.as_str(), "lexical" | "openai") {
             return Err(ConfigError::Invalid {
                 name: "PORQUE_EMBEDDER",

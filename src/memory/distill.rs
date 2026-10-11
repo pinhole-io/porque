@@ -257,7 +257,11 @@ pub async fn distill_should_persist(
 }
 
 #[cfg(not(feature = "server"))]
-pub async fn distill_should_persist(_system_one: Option<()>, _input: &str, _response: &str) -> bool {
+pub async fn distill_should_persist(
+    _system_one: Option<()>,
+    _input: &str,
+    _response: &str,
+) -> bool {
     true
 }
 
@@ -306,7 +310,10 @@ pub async fn facts_should_persist(
 }
 
 #[cfg(not(feature = "server"))]
-pub async fn facts_should_persist(_system_one: Option<()>, facts: &[DistilledFact]) -> Option<Vec<bool>> {
+pub async fn facts_should_persist(
+    _system_one: Option<()>,
+    facts: &[DistilledFact],
+) -> Option<Vec<bool>> {
     let _ = facts;
     None
 }
@@ -815,7 +822,8 @@ mod tests {
                 .mount(&server)
                 .await;
             let system_one = test_client_for(&server.uri());
-            let keep = facts_should_persist(Some(&system_one), &[fact("hi"), fact("uses rust")]).await;
+            let keep =
+                facts_should_persist(Some(&system_one), &[fact("hi"), fact("uses rust")]).await;
             assert_eq!(keep, Some(vec![false, true]));
         }
 
@@ -847,7 +855,10 @@ mod tests {
                 .mount(&server)
                 .await;
             let system_one = test_client_for(&server.uri());
-            assert!(fact_is_near_duplicate(Some(&system_one), &fact("prefers rust"), "likes rust").await);
+            assert!(
+                fact_is_near_duplicate(Some(&system_one), &fact("prefers rust"), "likes rust")
+                    .await
+            );
         }
 
         #[tokio::test]
@@ -861,7 +872,10 @@ mod tests {
                 .mount(&server)
                 .await;
             let system_one = test_client_for(&server.uri());
-            assert!(!fact_is_near_duplicate(Some(&system_one), &fact("prefers rust"), "likes rust").await);
+            assert!(
+                !fact_is_near_duplicate(Some(&system_one), &fact("prefers rust"), "likes rust")
+                    .await
+            );
         }
     }
 }

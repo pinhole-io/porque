@@ -2,7 +2,9 @@
 
 pub mod system_one;
 
-pub use system_one::{clip_state, SystemOneClient, CHOICE_MIN_CONFIDENCE, SYSTEM_ONE_TIMEOUT, NOUL_YES};
+pub use system_one::{
+    clip_state, SystemOneClient, CHOICE_MIN_CONFIDENCE, NOUL_YES, SYSTEM_ONE_TIMEOUT,
+};
 
 use superglue::chat::{complete_with_tools, ChatOptions, CompletionOutcome};
 use superglue::guardrails::GuardrailRegistry;

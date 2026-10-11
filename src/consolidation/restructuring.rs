@@ -46,7 +46,13 @@ async fn domain_state_label(correction_rate: f64, contradiction_density: f64) ->
     let Some(system_one) = SystemOneClient::from_parts(creds, "typesafe:jev-latest") else {
         return threshold;
     };
-    domain_state_from_system_one(&system_one, correction_rate, contradiction_density, threshold).await
+    domain_state_from_system_one(
+        &system_one,
+        correction_rate,
+        contradiction_density,
+        threshold,
+    )
+    .await
 }
 
 #[cfg(feature = "server")]

@@ -12,7 +12,7 @@ use crate::embedder::PorqueEmbedder;
 use crate::graphiti::{
     format_graph_context_markdown, maybe_spawn_ingest, messages_for_turn, GraphContextSource,
 };
-use crate::llm::{SystemOneClient, LlmClient};
+use crate::llm::{LlmClient, SystemOneClient};
 use crate::memory::{
     distill_should_persist, distill_turn_with_fallback, fact_is_near_duplicate,
     facts_should_persist, lexical_overlap, DistilledFact, DistilledPattern, MemoryRetriever,
@@ -149,6 +149,7 @@ impl TurnEngine {
             self.embedder.embed(input)
         );
         let query_vector = query_vector?;
+        let mode_result = mode_result?;
         let query = RetrievalQuery {
             query_vector,
             embedding_source_text: input.to_string(),
@@ -369,6 +370,7 @@ impl TurnEngine {
             self.embedder.embed(&req.input)
         );
         let query_vector = query_vector?;
+        let mode_result = mode_result?;
         let query = RetrievalQuery {
             query_vector,
             embedding_source_text: req.input.clone(),

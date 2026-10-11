@@ -174,7 +174,6 @@ Changing `PORQUE_EMBEDDING_MODEL` or `QDRANT_DIMS` requires a Qdrant re-index.
 | Embed HTTP router | `cargo run --example embed_http_demo` | Postgres |
 | Artifact store | `cargo run --example artifact_demo` | Postgres |
 | Consolidation jobs | `cargo run --example consolidation_demo` | Postgres |
-| Mode detection | `cargo run --example mode_detection_demo` | nothing |
 | Prompt assembly (no LLM) | `cargo run --example prompt_assembly_demo` | nothing |
 | Scripted scenario harness | `cargo run --example agent_scenario_demo --features scenario-harness` | Postgres |
 

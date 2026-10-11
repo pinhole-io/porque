@@ -55,11 +55,6 @@ name = "consolidation_demo"
 path = "examples/consolidation_demo.rs"
 
 [[example]]
-name = "mode_detection_demo"
-path = "examples/mode_detection_demo.rs"
-required-features = ["server"]
-
-[[example]]
 name = "prompt_assembly_demo"
 path = "examples/prompt_assembly_demo.rs"
 required-features = ["server"]

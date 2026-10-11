@@ -1896,7 +1896,8 @@ mod tests {
                 .await;
             let system_one = test_client_for(&server.uri());
             let scores =
-                judge_pattern_applies(&system_one, &stub_retrieval_query(), &[memory.clone()]).await;
+                judge_pattern_applies(&system_one, &stub_retrieval_query(), &[memory.clone()])
+                    .await;
             assert_eq!(scores.get(&id).copied().unwrap(), 0.1);
             let (out, _) = filter_and_precursor_logs(
                 &stub_retrieval_query(),
@@ -1987,9 +1988,13 @@ mod tests {
                 .mount(&server)
                 .await;
             let system_one = test_client_for(&server.uri());
-            let winners =
-                judge_contradiction_winners(&system_one, &stub_retrieval_query(), &[sm_a, sm_b], &[c])
-                    .await;
+            let winners = judge_contradiction_winners(
+                &system_one,
+                &stub_retrieval_query(),
+                &[sm_a, sm_b],
+                &[c],
+            )
+            .await;
             assert_eq!(winners.values().next().copied(), Some(qb.id));
         }
 
@@ -2089,9 +2094,13 @@ mod tests {
                 .mount(&server)
                 .await;
             let system_one = test_client_for(&server.uri()).with_timeout(Duration::from_millis(40));
-            let winners =
-                judge_contradiction_winners(&system_one, &stub_retrieval_query(), &[sm_a, sm_b], &[c])
-                    .await;
+            let winners = judge_contradiction_winners(
+                &system_one,
+                &stub_retrieval_query(),
+                &[sm_a, sm_b],
+                &[c],
+            )
+            .await;
             assert!(winners.is_empty());
         }
 
@@ -2140,9 +2149,13 @@ mod tests {
                 .mount(&server)
                 .await;
             let system_one = test_client_for(&server.uri());
-            let winners =
-                judge_pattern_clusters(&system_one, &query, &[sm1.clone(), sm2.clone()], &HashMap::new())
-                    .await;
+            let winners = judge_pattern_clusters(
+                &system_one,
+                &query,
+                &[sm1.clone(), sm2.clone()],
+                &HashMap::new(),
+            )
+            .await;
             assert_eq!(winners.get(&key).copied(), Some(second.id));
             let mut logs = vec![];
             let merged = reconcile_pattern_preferences_inner(
@@ -2189,7 +2202,8 @@ mod tests {
                 .mount(&server)
                 .await;
             let system_one = test_client_for(&server.uri());
-            let out = rerank_memories_system_one(&system_one, &stub_retrieval_query(), vec![sm]).await;
+            let out =
+                rerank_memories_system_one(&system_one, &stub_retrieval_query(), vec![sm]).await;
             assert!((out[0].relevance - 1.0).abs() < f32::EPSILON);
         }
     }
