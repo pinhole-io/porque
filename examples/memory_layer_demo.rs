@@ -98,7 +98,6 @@ async fn demo() -> Result<(), PorqueMemoryError> {
             profile_data: json!({ "gen": 7 }),
             derived_from: vec![],
             supersedes_id: None,
-            source_turn_id: None,
         })
         .await?;
 
@@ -109,7 +108,6 @@ async fn demo() -> Result<(), PorqueMemoryError> {
             profile_data: json!({ "gen": 8 }),
             derived_from: vec![],
             supersedes_id: Some(profile_v7),
-            source_turn_id: None,
         })
         .await?;
 

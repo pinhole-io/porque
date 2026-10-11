@@ -181,7 +181,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             domain: Some("demo".into()),
             metadata: serde_json::json!({ "turn_id": turn1.turn_id }),
             supersedes_id: None,
-            source_turn_id: None,
         })
         .await?;
     checklist.push("artifact");
