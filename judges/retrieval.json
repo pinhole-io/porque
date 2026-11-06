@@ -1,0 +1,110 @@
+{
+  "pattern_applies": {
+    "id": "porque.pattern_applies",
+    "model": "typesafe:jev-latest",
+    "timeout_ms": 400,
+    "on_error": "empty",
+    "repeat": {
+      "id_prefix": "pattern:",
+      "template": {
+        "type": "noul",
+        "instructions": "Does this stored pattern apply to the current turn?",
+        "criteria": {
+          "true": "The turn matches the pattern's modes, topics, projects, or domain.",
+          "false": "The turn is outside the pattern's applies_when context."
+        }
+      },
+      "output": {
+        "kind": "noul",
+        "name": "applies"
+      }
+    }
+  },
+  "contradiction": {
+    "id": "porque.contradiction",
+    "model": "typesafe:jev-latest",
+    "timeout_ms": 400,
+    "on_error": "empty",
+    "repeat": {
+      "id_prefix": "contradiction:",
+      "template": {
+        "type": "choice",
+        "instructions": "Which memory should win this contradiction for the current turn?"
+      },
+      "output": {
+        "kind": "choice",
+        "name": "winners",
+        "min_confidence": 0.6,
+        "on_unknown": "omit"
+      }
+    }
+  },
+  "explicit_voice": {
+    "id": "porque.explicit_voice",
+    "model": "typesafe:jev-latest",
+    "timeout_ms": 400,
+    "on_error": "empty",
+    "questions": {
+      "voice": {
+        "type": "choice",
+        "instructions": "Did the user ask for a specific answer length or voice?",
+        "options": {
+          "concise": "Short, terse, or brief answers.",
+          "detailed": "Long, thorough, or detailed answers.",
+          "none": "No explicit length preference."
+        }
+      }
+    },
+    "outputs": [
+      {
+        "kind": "choice",
+        "name": "voice",
+        "from": "voice",
+        "min_confidence": 0.6,
+        "omit": ["none"],
+        "on_unknown": "omit"
+      }
+    ]
+  },
+  "pattern_clusters": {
+    "id": "porque.pattern_clusters",
+    "model": "typesafe:jev-latest",
+    "timeout_ms": 400,
+    "on_error": "empty",
+    "repeat": {
+      "id_prefix": "cluster:",
+      "template": {
+        "type": "choice",
+        "instructions": "Which stored pattern should apply for this turn?"
+      },
+      "output": {
+        "kind": "choice",
+        "name": "winners",
+        "min_confidence": 0.6,
+        "on_unknown": "omit"
+      }
+    }
+  },
+  "rerank": {
+    "id": "porque.rerank",
+    "model": "typesafe:jev-latest",
+    "timeout_ms": 400,
+    "on_error": "empty",
+    "repeat": {
+      "id_prefix": "mem:",
+      "template": {
+        "type": "score",
+        "instructions": "How much does this memory help answer the current turn?",
+        "levels": [
+          "Not useful for this turn",
+          "Somewhat useful",
+          "Directly useful"
+        ]
+      },
+      "output": {
+        "kind": "score",
+        "name": "scores"
+      }
+    }
+  }
+}

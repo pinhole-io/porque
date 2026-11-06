@@ -621,12 +621,26 @@ fn memory_line(memory: &MemoryRecord) -> String {
 }
 
 #[cfg(feature = "server")]
+fn retrieval_judge(name: &str) -> &'static superglue::judge::JudgeConfig {
+    use std::sync::OnceLock;
+
+    static SET: OnceLock<std::collections::BTreeMap<String, superglue::judge::JudgeConfig>> =
+        OnceLock::new();
+    let set = SET.get_or_init(|| {
+        superglue::judge::configs_from_json(include_str!("../../judges/retrieval.json"))
+            .expect("retrieval judge config")
+    });
+    set.get(name)
+        .unwrap_or_else(|| panic!("missing retrieval judge {name}"))
+}
+
+#[cfg(feature = "server")]
 async fn judge_pattern_applies(
     system_one: &crate::llm::SystemOneClient,
     query: &RetrievalQuery,
     memories: &[MemoryRecord],
 ) -> HashMap<Uuid, f32> {
-    use superglue::systemone::{Noul, Questions, SystemOneRequest};
+    use superglue::judge::{JudgeInput, JudgeItem};
 
     let patterns: Vec<&MemoryRecord> = memories
         .iter()
@@ -636,17 +650,10 @@ async fn judge_pattern_applies(
         return HashMap::new();
     }
 
-    let mut questions = Questions::new();
     let mut pattern_json = Vec::new();
+    let mut items = Vec::new();
     for memory in &patterns {
-        let key = format!("pattern:{}", memory.id);
-        questions.insert(
-            key,
-            Noul::new("Does this stored pattern apply to the current turn?").criteria(
-                "The turn matches the pattern's modes, topics, projects, or domain.",
-                "The turn is outside the pattern's applies_when context.",
-            ),
-        );
+        items.push(JudgeItem::new(memory.id.to_string()));
         pattern_json.push(serde_json::json!({
             "id": memory.id,
             "summary": memory_line(memory),
@@ -665,16 +672,27 @@ async fn judge_pattern_applies(
         patterns = patterns.len(),
         "retrieval: pattern applies started"
     );
-    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
-    let Some(response) = system_one.evaluate(request).await else {
+    let Ok(verdict) = system_one
+        .judge(
+            retrieval_judge("pattern_applies"),
+            JudgeInput::json(state).with_items(items),
+        )
+        .await
+    else {
+        return HashMap::new();
+    };
+    let Some(mapped) = verdict.map("applies") else {
         return HashMap::new();
     };
     let mut out = HashMap::new();
-    for memory in patterns {
-        let key = format!("pattern:{}", memory.id);
-        if let Some(noul) = response.answer(&key).and_then(|a| a.noul()) {
-            out.insert(memory.id, noul as f32);
-        }
+    for (id, value) in mapped {
+        let Ok(uuid) = Uuid::parse_str(id) else {
+            continue;
+        };
+        let Some(noul) = value.as_number() else {
+            continue;
+        };
+        out.insert(uuid, noul as f32);
     }
     tracing::info!(scored = out.len(), "retrieval: pattern applies finished");
     out
@@ -687,7 +705,7 @@ async fn judge_contradiction_winners(
     scored: &[ScoredMemory],
     contradictions: &[ContradictionRecord],
 ) -> HashMap<Uuid, Uuid> {
-    use superglue::systemone::{choice_if_confident, Choice, Questions, SystemOneRequest};
+    use superglue::judge::{JudgeInput, JudgeItem};
 
     let mut pairs = Vec::new();
     for c in contradictions {
@@ -701,13 +719,11 @@ async fn judge_contradiction_winners(
         return HashMap::new();
     }
 
-    let mut questions = Questions::new();
     let mut pair_json = Vec::new();
+    let mut items = Vec::new();
     for (c, a, b) in &pairs {
-        let key = format!("contradiction:{}", c.id);
-        questions.insert(
-            key,
-            Choice::new("Which memory should win this contradiction for the current turn?")
+        items.push(
+            JudgeItem::new(c.id.to_string())
                 .option(a.memory.id.to_string(), memory_line(&a.memory))
                 .option(b.memory.id.to_string(), memory_line(&b.memory)),
         );
@@ -728,17 +744,24 @@ async fn judge_contradiction_winners(
         pairs = pairs.len(),
         "retrieval: contradiction started"
     );
-    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
-    let Some(response) = system_one.evaluate(request).await else {
+    let Ok(verdict) = system_one
+        .judge(
+            retrieval_judge("contradiction"),
+            JudgeInput::json(state).with_items(items),
+        )
+        .await
+    else {
+        return HashMap::new();
+    };
+    let Some(mapped) = verdict.map("winners") else {
         return HashMap::new();
     };
     let mut out = HashMap::new();
     for (c, a, b) in pairs {
-        let key = format!("contradiction:{}", c.id);
-        let Some(answer) = response.answer(&key) else {
-            continue;
-        };
-        let Some(choice) = choice_if_confident(answer, crate::llm::CHOICE_MIN_CONFIDENCE) else {
+        let Some(choice) = mapped
+            .get(&c.id.to_string())
+            .and_then(|value| value.as_text())
+        else {
             continue;
         };
         let Ok(winner) = Uuid::parse_str(choice) else {
@@ -761,16 +784,8 @@ async fn judge_explicit_voice(
     system_one: &crate::llm::SystemOneClient,
     query: &RetrievalQuery,
 ) -> Option<ExplicitVoice> {
-    use superglue::systemone::{choice_if_confident, Choice, Questions, SystemOneRequest};
+    use superglue::judge::JudgeInput;
 
-    let mut questions = Questions::new();
-    questions.insert(
-        "voice",
-        Choice::new("Did the user ask for a specific answer length or voice?")
-            .option("concise", "Short, terse, or brief answers.")
-            .option("detailed", "Long, thorough, or detailed answers.")
-            .option("none", "No explicit length preference."),
-    );
     let state = serde_json::json!({
         "query": crate::llm::clip_state(&query.embedding_source_text, 400),
         "explicit_instruction": query
@@ -779,10 +794,12 @@ async fn judge_explicit_voice(
             .map(|s| crate::llm::clip_state(s, 160)),
     });
     tracing::info!(model = %system_one.model(), "retrieval: voice started");
-    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
-    let response = system_one.evaluate(request).await?;
-    let choice = choice_if_confident(response.answer("voice")?, crate::llm::CHOICE_MIN_CONFIDENCE)?;
-    tracing::info!(choice, "retrieval: voice finished");
+    let verdict = system_one
+        .judge(retrieval_judge("explicit_voice"), JudgeInput::json(state))
+        .await
+        .ok()?;
+    let choice = verdict.text("voice")?;
+    tracing::info!("retrieval: voice finished");
     match choice {
         "concise" => Some(ExplicitVoice::Concise),
         "detailed" => Some(ExplicitVoice::Detailed),
@@ -797,7 +814,7 @@ async fn judge_pattern_clusters(
     ranked: &[ScoredMemory],
     applies_overrides: &HashMap<Uuid, f32>,
 ) -> HashMap<String, Uuid> {
-    use superglue::systemone::{choice_if_confident, Choice, Questions, SystemOneRequest};
+    use superglue::judge::{JudgeInput, JudgeItem};
 
     let mut keyed: HashMap<String, Vec<&ScoredMemory>> = HashMap::new();
     for sm in ranked {
@@ -824,19 +841,19 @@ async fn judge_pattern_clusters(
         return HashMap::new();
     }
 
-    let mut questions = Questions::new();
     let mut cluster_json = Vec::new();
+    let mut items = Vec::new();
     for (key, cluster) in &close {
-        let mut choice = Choice::new("Which stored pattern should apply for this turn?");
+        let mut item = JudgeItem::new(key.clone());
         let mut members = Vec::new();
         for sm in cluster.iter().take(4) {
-            choice = choice.option(sm.memory.id.to_string(), memory_line(&sm.memory));
+            item = item.option(sm.memory.id.to_string(), memory_line(&sm.memory));
             members.push(serde_json::json!({
                 "id": sm.memory.id,
                 "summary": memory_line(&sm.memory),
             }));
         }
-        questions.insert(format!("cluster:{key}"), choice);
+        items.push(item);
         cluster_json.push(serde_json::json!({ "key": key, "members": members }));
     }
     let state = serde_json::json!({
@@ -849,16 +866,21 @@ async fn judge_pattern_clusters(
         clusters = close.len(),
         "retrieval: pattern cluster started"
     );
-    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
-    let Some(response) = system_one.evaluate(request).await else {
+    let Ok(verdict) = system_one
+        .judge(
+            retrieval_judge("pattern_clusters"),
+            JudgeInput::json(state).with_items(items),
+        )
+        .await
+    else {
+        return HashMap::new();
+    };
+    let Some(mapped) = verdict.map("winners") else {
         return HashMap::new();
     };
     let mut out = HashMap::new();
     for (key, cluster) in close {
-        let Some(answer) = response.answer(&format!("cluster:{key}")) else {
-            continue;
-        };
-        let Some(choice) = choice_if_confident(answer, crate::llm::CHOICE_MIN_CONFIDENCE) else {
+        let Some(choice) = mapped.get(&key).and_then(|value| value.as_text()) else {
             continue;
         };
         let Ok(winner) = Uuid::parse_str(choice) else {
@@ -878,7 +900,7 @@ async fn rerank_memories_system_one(
     query: &RetrievalQuery,
     mut items: Vec<ScoredMemory>,
 ) -> Vec<ScoredMemory> {
-    use superglue::systemone::{Questions, Score, SystemOneRequest};
+    use superglue::judge::{JudgeInput, JudgeItem};
 
     if items.is_empty() {
         return items;
@@ -889,18 +911,10 @@ async fn rerank_memories_system_one(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let cap = items.len().min(16);
-    let mut questions = Questions::new();
     let mut mem_json = Vec::new();
+    let mut judge_items = Vec::new();
     for sm in items.iter().take(cap) {
-        let key = format!("mem:{}", sm.memory.id);
-        questions.insert(
-            key,
-            Score::new("How much does this memory help answer the current turn?").levels([
-                "Not useful for this turn",
-                "Somewhat useful",
-                "Directly useful",
-            ]),
-        );
+        judge_items.push(JudgeItem::new(sm.memory.id.to_string()));
         mem_json.push(serde_json::json!({
             "id": sm.memory.id,
             "type": format!("{:?}", sm.memory.memory_type),
@@ -917,13 +931,23 @@ async fn rerank_memories_system_one(
         candidates = cap,
         "retrieval: rerank started"
     );
-    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
-    let Some(response) = system_one.evaluate(request).await else {
+    let Ok(verdict) = system_one
+        .judge(
+            retrieval_judge("rerank"),
+            JudgeInput::json(state).with_items(judge_items),
+        )
+        .await
+    else {
+        return items;
+    };
+    let Some(mapped) = verdict.map("scores") else {
         return items;
     };
     for sm in items.iter_mut().take(cap) {
-        let key = format!("mem:{}", sm.memory.id);
-        if let Some(score) = response.answer(&key).and_then(|a| a.score()) {
+        if let Some(score) = mapped
+            .get(&sm.memory.id.to_string())
+            .and_then(|value| value.as_number())
+        {
             sm.relevance = (score / 2.0).clamp(0.0, 1.0) as f32;
         }
     }

@@ -223,37 +223,53 @@ pub async fn distill_should_persist(
     response: &str,
 ) -> bool {
     use crate::llm::clip_state;
-    use superglue::systemone::{Noul, Questions, SystemOneRequest};
+    use superglue::judge::JudgeInput;
 
     let Some(system_one) = system_one else {
         return true;
     };
-    let mut questions = Questions::new();
-    questions.insert(
-        "worth_storing",
-        Noul::new("Is this completed turn worth storing as long-term memory?").criteria(
-            "The turn adds a durable fact, preference, decision, or pattern.",
-            "The turn is greeting, noise, or already captured with no new content.",
-        ),
-    );
     let state = format!(
         "User: {}\nAssistant: {}",
         clip_state(input, 800),
         clip_state(response, 800)
     );
     tracing::info!(model = %system_one.model(), "distill: worth-store started");
-    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
-    match system_one.evaluate(request).await {
-        Some(response) => {
-            let skip = response
-                .answer("worth_storing")
-                .and_then(|answer| answer.noul())
-                .is_some_and(|noul| noul < crate::llm::NOUL_YES);
-            tracing::info!(skip, "distill: worth-store finished");
-            !skip
-        }
-        None => true,
-    }
+    let Ok(verdict) = system_one
+        .judge(worth_store_judge(), JudgeInput::text(state))
+        .await
+    else {
+        return true;
+    };
+    let skip = verdict.bool("worth_storing") == Some(false);
+    tracing::info!(skip, "distill: worth-store finished");
+    !skip
+}
+
+#[cfg(feature = "server")]
+fn worth_store_judge() -> &'static superglue::judge::JudgeConfig {
+    use std::sync::OnceLock;
+
+    use superglue::judge::{JudgeBuilder, OnError};
+
+    static JUDGE: OnceLock<superglue::judge::JudgeConfig> = OnceLock::new();
+    JUDGE.get_or_init(|| {
+        JudgeBuilder::new("porque.worth_store")
+            .on_error(OnError::Empty)
+            .noul(
+                "worth_storing",
+                "Is this completed turn worth storing as long-term memory?",
+            )
+            .criteria(
+                "The turn adds a durable fact, preference, decision, or pattern.",
+                "The turn is greeting, noise, or already captured with no new content.",
+            )
+            .done()
+            .noul_output("worth_storing", "worth_storing")
+            .threshold(crate::llm::NOUL_YES)
+            .done()
+            .build()
+            .expect("worth-store judge")
+    })
 }
 
 #[cfg(not(feature = "server"))]
@@ -272,41 +288,61 @@ pub async fn facts_should_persist(
     facts: &[DistilledFact],
 ) -> Option<Vec<bool>> {
     use crate::llm::clip_state;
-    use superglue::systemone::{Noul, Questions, SystemOneRequest};
+    use superglue::judge::{JudgeInput, JudgeItem, VerdictValue};
 
     let system_one = system_one?;
     if facts.is_empty() {
         return Some(Vec::new());
     }
-    let mut questions = Questions::new();
     let mut fact_json = Vec::new();
+    let mut items = Vec::with_capacity(facts.len());
     for (i, fact) in facts.iter().enumerate() {
-        let key = format!("fact:{i}");
-        questions.insert(
-            key,
-            Noul::new("Is this a durable fact worth storing?").criteria(
-                "A lasting preference, decision, identity, or world fact.",
-                "Noise, greeting, or turn-only chatter.",
-            ),
-        );
+        items.push(JudgeItem::new(i.to_string()));
         fact_json.push(serde_json::json!({
             "i": i,
             "content": clip_state(&fact.content, 240),
             "domain": fact.domain,
         }));
     }
-    let request = SystemOneRequest::new(serde_json::json!({ "facts": fact_json }), questions)
-        .with_model(system_one.model());
+    let input = JudgeInput::json(serde_json::json!({ "facts": fact_json })).with_items(items);
     tracing::info!(model = %system_one.model(), facts = facts.len(), "distill: facts started");
-    let response = system_one.evaluate(request).await?;
+    let Ok(verdict) = system_one.judge(facts_judge(), input).await else {
+        return None;
+    };
+    let mapped = verdict.map("keep")?;
     let mut keep = Vec::with_capacity(facts.len());
     for i in 0..facts.len() {
-        let key = format!("fact:{i}");
-        let noul = response.answer(&key).and_then(|a| a.noul());
-        keep.push(noul.is_none_or(|n| n >= crate::llm::NOUL_YES));
+        let flag = mapped
+            .get(&i.to_string())
+            .and_then(VerdictValue::as_bool)
+            .unwrap_or(true);
+        keep.push(flag);
     }
     tracing::info!("distill: facts finished");
     Some(keep)
+}
+
+#[cfg(feature = "server")]
+fn facts_judge() -> &'static superglue::judge::JudgeConfig {
+    use std::sync::OnceLock;
+
+    use superglue::judge::{JudgeBuilder, OnError};
+
+    static JUDGE: OnceLock<superglue::judge::JudgeConfig> = OnceLock::new();
+    JUDGE.get_or_init(|| {
+        JudgeBuilder::new("porque.facts")
+            .on_error(OnError::Empty)
+            .repeat_noul("keep", "Is this a durable fact worth storing?")
+            .criteria(
+                "A lasting preference, decision, identity, or world fact.",
+                "Noise, greeting, or turn-only chatter.",
+            )
+            .id_prefix("fact:")
+            .threshold(crate::llm::NOUL_YES)
+            .done()
+            .build()
+            .expect("facts judge")
+    })
 }
 
 #[cfg(not(feature = "server"))]
@@ -326,31 +362,49 @@ pub async fn fact_is_near_duplicate(
     existing_content: &str,
 ) -> bool {
     use crate::llm::clip_state;
-    use superglue::systemone::{Noul, Questions, SystemOneRequest};
+    use superglue::judge::JudgeInput;
 
     let Some(system_one) = system_one else {
         return false;
     };
-    let mut questions = Questions::new();
-    questions.insert(
-        "same",
-        Noul::new("Is the new fact the same as the stored fact, only reworded?").criteria(
-            "Same claim. Skip insert.",
-            "New or updated information. Store it.",
-        ),
-    );
     let state = serde_json::json!({
         "new": clip_state(&fact.content, 240),
         "existing": clip_state(existing_content, 240),
     });
-    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
-    match system_one.evaluate(request).await {
-        Some(response) => response
-            .answer("same")
-            .and_then(|a| a.noul())
-            .is_some_and(|noul| noul >= crate::llm::NOUL_YES),
-        None => false,
-    }
+    let Ok(verdict) = system_one
+        .judge(near_duplicate_judge(), JudgeInput::json(state))
+        .await
+    else {
+        return false;
+    };
+    verdict.bool("same") == Some(true)
+}
+
+#[cfg(feature = "server")]
+fn near_duplicate_judge() -> &'static superglue::judge::JudgeConfig {
+    use std::sync::OnceLock;
+
+    use superglue::judge::{JudgeBuilder, OnError};
+
+    static JUDGE: OnceLock<superglue::judge::JudgeConfig> = OnceLock::new();
+    JUDGE.get_or_init(|| {
+        JudgeBuilder::new("porque.near_duplicate")
+            .on_error(OnError::Empty)
+            .noul(
+                "same",
+                "Is the new fact the same as the stored fact, only reworded?",
+            )
+            .criteria(
+                "Same claim. Skip insert.",
+                "New or updated information. Store it.",
+            )
+            .done()
+            .noul_output("same", "same")
+            .threshold(crate::llm::NOUL_YES)
+            .done()
+            .build()
+            .expect("near-duplicate judge")
+    })
 }
 
 #[cfg(not(feature = "server"))]

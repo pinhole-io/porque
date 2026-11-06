@@ -1,9 +1,35 @@
 //! Conversation mode from System One.
 
+use std::sync::OnceLock;
+
 use crate::error::PorqueError;
 use crate::llm::SystemOneClient;
 use crate::turn::types::{ConversationMode, ModeResult};
-use superglue::systemone::{Choice, Questions, SystemOneRequest};
+use superglue::judge::{JudgeBuilder, JudgeError, JudgeInput, OnError, UnknownPolicy};
+
+fn mode_judge() -> &'static superglue::judge::JudgeConfig {
+    static JUDGE: OnceLock<superglue::judge::JudgeConfig> = OnceLock::new();
+    JUDGE.get_or_init(|| {
+        JudgeBuilder::new("porque.mode")
+            .on_error(OnError::Error)
+            .choice(
+                "mode",
+                "Classify the conversational mode of this user turn.",
+            )
+            .option("urgent", "Time-sensitive. Needs action now.")
+            .option("decision", "The user is choosing between options.")
+            .option("execution", "A concrete task to run, fix, or implement.")
+            .option("exploration", "Open design, architecture, or speculation.")
+            .done()
+            .choice_output("mode", "mode")
+            .on_unknown(UnknownPolicy::Pass)
+            .required()
+            .emit_confidence()
+            .done()
+            .build()
+            .expect("mode judge")
+    })
+}
 
 /// Detect mode with System One.
 ///
@@ -33,28 +59,22 @@ async fn classify_mode_system_one(
     system_one: &SystemOneClient,
     input: &str,
 ) -> Result<ModeResult, PorqueError> {
-    let mut questions = Questions::new();
-    questions.insert(
-        "mode",
-        Choice::new("Classify the conversational mode of this user turn.")
-            .option("urgent", "Time-sensitive. Needs action now.")
-            .option("decision", "The user is choosing between options.")
-            .option("execution", "A concrete task to run, fix, or implement.")
-            .option("exploration", "Open design, architecture, or speculation."),
-    );
     tracing::info!(model = %system_one.model(), "mode: typesafe started");
-    let request =
-        SystemOneRequest::new(input.to_string(), questions).with_model(system_one.model());
-    let response = system_one
-        .evaluate(request)
+    let verdict = match system_one
+        .judge(mode_judge(), JudgeInput::text(input))
         .await
-        .ok_or_else(|| PorqueError::Llm("system one mode call failed".to_string()))?;
-    let answer = response
-        .answer("mode")
+    {
+        Ok(verdict) => verdict,
+        Err(JudgeError::Missing(_)) => {
+            return Err(PorqueError::Llm("system one omitted mode".to_string()));
+        }
+        Err(_) => {
+            return Err(PorqueError::Llm("system one mode call failed".to_string()));
+        }
+    };
+    let choice = verdict
+        .text("mode")
         .ok_or_else(|| PorqueError::Llm("system one omitted mode".to_string()))?;
-    let choice = answer
-        .choice()
-        .ok_or_else(|| PorqueError::Llm("system one mode was not a choice".to_string()))?;
     if choice == ConversationMode::Voice.as_str() {
         return Err(PorqueError::Llm(
             "system one returned voice for a text turn".to_string(),
@@ -62,7 +82,7 @@ async fn classify_mode_system_one(
     }
     let mode = ConversationMode::parse(choice)
         .ok_or_else(|| PorqueError::Llm(format!("system one returned unknown mode: {choice}")))?;
-    let confidence = answer.confidence().unwrap_or(0.0);
+    let confidence = verdict.number("mode_confidence").unwrap_or(0.0);
     tracing::info!(mode = mode.as_str(), confidence, "mode: typesafe finished");
     Ok(ModeResult {
         mode,
@@ -108,6 +128,7 @@ mod tests {
             .await
             .expect("system one choice");
         assert_eq!(result.mode, ConversationMode::Urgent);
+        assert_eq!(result.confidence, 0.2);
         assert_eq!(result.features, vec!["system_one:choice".to_string()]);
     }
 

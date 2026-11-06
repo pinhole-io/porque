@@ -118,32 +118,50 @@ async fn graphiti_should_ingest(
     response: &str,
 ) -> bool {
     use crate::llm::clip_state;
-    use superglue::systemone::{Noul, Questions, SystemOneRequest};
+    use superglue::judge::JudgeInput;
 
     let Some(system_one) = system_one else {
         return true;
     };
-    let mut questions = Questions::new();
-    questions.insert(
-        "ingest",
-        Noul::new("Does this turn add entities or relations worth graph ingest?").criteria(
-            "Named people, projects, decisions, or lasting relations.",
-            "Greeting, noise, or no new graph entities.",
-        ),
-    );
     let state = format!(
         "User: {}\nAssistant: {}",
         clip_state(input, 400),
         clip_state(response, 400)
     );
-    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
-    match system_one.evaluate(request).await {
-        Some(response) => response
-            .answer("ingest")
-            .and_then(|a| a.noul())
-            .is_none_or(|noul| noul >= crate::llm::NOUL_YES),
-        None => true,
-    }
+    let Ok(verdict) = system_one
+        .judge(ingest_judge(), JudgeInput::text(state))
+        .await
+    else {
+        return true;
+    };
+    verdict.bool("ingest") != Some(false)
+}
+
+#[cfg(feature = "server")]
+fn ingest_judge() -> &'static superglue::judge::JudgeConfig {
+    use std::sync::OnceLock;
+
+    use superglue::judge::{JudgeBuilder, OnError};
+
+    static JUDGE: OnceLock<superglue::judge::JudgeConfig> = OnceLock::new();
+    JUDGE.get_or_init(|| {
+        JudgeBuilder::new("porque.graph_ingest")
+            .on_error(OnError::Empty)
+            .noul(
+                "ingest",
+                "Does this turn add entities or relations worth graph ingest?",
+            )
+            .criteria(
+                "Named people, projects, decisions, or lasting relations.",
+                "Greeting, noise, or no new graph entities.",
+            )
+            .done()
+            .noul_output("ingest", "ingest")
+            .threshold(crate::llm::NOUL_YES)
+            .done()
+            .build()
+            .expect("graph ingest judge")
+    })
 }
 
 #[cfg(test)]

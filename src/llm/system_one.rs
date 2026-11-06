@@ -95,6 +95,25 @@ impl SystemOneClient {
         &self.model
     }
 
+    /// Run `config` with this client's model and timeout.
+    pub async fn judge(
+        &self,
+        config: &superglue::judge::JudgeConfig,
+        input: superglue::judge::JudgeInput,
+    ) -> Result<superglue::judge::Verdict, superglue::judge::JudgeError> {
+        superglue::judge::run(
+            &self.http,
+            &self.credentials,
+            config,
+            input,
+            superglue::judge::JudgeOverrides {
+                model: Some(self.model.clone()),
+                timeout: Some(self.timeout),
+            },
+        )
+        .await
+    }
+
     /// Evaluate `request` with the configured timeout. `None` on error or timeout.
     pub async fn evaluate(&self, request: SystemOneRequest) -> Option<SystemOneResponse> {
         let questions = request.questions.len();

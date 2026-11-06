@@ -62,37 +62,52 @@ async fn domain_state_from_system_one(
     contradiction_density: f64,
     threshold: &'static str,
 ) -> &'static str {
-    use superglue::systemone::{choice_if_confident, Choice, Questions, SystemOneRequest};
+    use superglue::judge::JudgeInput;
 
-    let mut questions = Questions::new();
-    questions.insert(
-        "state",
-        Choice::new("What is the memory-domain health label?")
-            .option("stable", "Rates are noise. Domain is stable.")
-            .option(
-                "contested",
-                "User corrections or contradictions are rising.",
-            )
-            .option("restructuring", "The domain needs a rewrite."),
-    );
     let state = serde_json::json!({
         "correction_rate": correction_rate,
         "contradiction_density": contradiction_density,
         "threshold_label": threshold,
     });
-    let request = SystemOneRequest::new(state, questions).with_model(system_one.model());
-    let Some(response) = system_one.evaluate(request).await else {
+    let Ok(verdict) = system_one
+        .judge(domain_state_judge(), JudgeInput::json(state))
+        .await
+    else {
         return threshold;
     };
-    match response
-        .answer("state")
-        .and_then(|answer| choice_if_confident(answer, crate::llm::CHOICE_MIN_CONFIDENCE))
-    {
+    match verdict.text("state") {
         Some("stable") => "stable",
         Some("contested") => "contested",
         Some("restructuring") => "restructuring",
         _ => threshold,
     }
+}
+
+#[cfg(feature = "server")]
+fn domain_state_judge() -> &'static superglue::judge::JudgeConfig {
+    use std::sync::OnceLock;
+
+    use superglue::judge::{JudgeBuilder, OnError, UnknownPolicy};
+
+    static JUDGE: OnceLock<superglue::judge::JudgeConfig> = OnceLock::new();
+    JUDGE.get_or_init(|| {
+        JudgeBuilder::new("porque.domain_state")
+            .on_error(OnError::Empty)
+            .choice("state", "What is the memory-domain health label?")
+            .option("stable", "Rates are noise. Domain is stable.")
+            .option(
+                "contested",
+                "User corrections or contradictions are rising.",
+            )
+            .option("restructuring", "The domain needs a rewrite.")
+            .done()
+            .choice_output("state", "state")
+            .min_confidence(crate::llm::CHOICE_MIN_CONFIDENCE)
+            .on_unknown(UnknownPolicy::Omit)
+            .done()
+            .build()
+            .expect("domain state judge")
+    })
 }
 
 #[cfg(not(feature = "server"))]
