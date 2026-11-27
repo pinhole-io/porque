@@ -8,6 +8,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::embedder::PorqueEmbedder;
+use crate::scope::AgentScope;
 use crate::PorqueMemoryError;
 
 use super::postgres::PostgresMemoryStore;
@@ -67,6 +68,14 @@ async fn upsert_payload_vector(
     payload: Value,
     dims: usize,
 ) -> Result<(), PorqueMemoryError> {
+    let agent_id = payload
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            PorqueMemoryError::InvalidState("memory index agent_id is missing".to_string())
+        })?;
+    AgentScope::from_db_key(agent_id)?;
+
     let embed_val = payload.get("embedding").ok_or_else(|| {
         PorqueMemoryError::InvalidState("memory index embedding is missing".to_string())
     })?;
@@ -82,11 +91,20 @@ async fn upsert_payload_vector(
     index.upsert_memory_vector(memory_id, vector, payload).await
 }
 
+#[derive(Clone, Debug)]
+struct OutboxMemorySource {
+    agent_id: String,
+    text: String,
+}
+
 #[async_trait]
 trait ReembeddingOutboxStore: Send + Sync {
     async fn pending(&self, batch: i64) -> Result<Vec<IndexOutboxItem>, PorqueMemoryError>;
 
-    async fn memory_texts(&self, ids: &[Uuid]) -> Result<HashMap<Uuid, String>, PorqueMemoryError>;
+    async fn memory_sources(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, OutboxMemorySource>, PorqueMemoryError>;
 
     async fn mark_processed(&self, row_ids: &[i64]) -> Result<(), PorqueMemoryError>;
 }
@@ -97,18 +115,21 @@ impl ReembeddingOutboxStore for PostgresMemoryStore {
         self.peek_index_outbox(batch).await
     }
 
-    async fn memory_texts(&self, ids: &[Uuid]) -> Result<HashMap<Uuid, String>, PorqueMemoryError> {
-        let memories = self.fetch_memories(ids).await?;
-        Ok(memories
+    async fn memory_sources(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, OutboxMemorySource>, PorqueMemoryError> {
+        let rows = self.memory_sources_unscoped(ids).await?;
+        Ok(rows
             .into_iter()
-            .map(|memory| {
-                let text = match memory.summary {
+            .map(|(id, agent_id, summary, content)| {
+                let text = match summary {
                     Some(summary) if !summary.trim().is_empty() => {
-                        format!("{summary}\n{}", memory.content)
+                        format!("{summary}\n{content}")
                     }
-                    _ => memory.content,
+                    _ => content,
                 };
-                (memory.id, text)
+                (id, OutboxMemorySource { agent_id, text })
             })
             .collect())
     }
@@ -155,14 +176,14 @@ async fn drain_reembedded(
         .filter(|row| row.op == "upsert")
         .map(|row| row.memory_id)
         .collect();
-    let memory_texts = store.memory_texts(&memory_ids).await?;
+    let sources = store.memory_sources(&memory_ids).await?;
     let mut processed = Vec::with_capacity(pending.len());
     let mut failed = false;
 
     for row in pending {
         let result = match row.op.as_str() {
             "delete" => index.delete_memory_vector(row.memory_id).await,
-            "upsert" => reembed_and_upsert(index, embedder, &memory_texts, &row).await,
+            "upsert" => reembed_and_upsert(index, embedder, &sources, &row).await,
             _ => {
                 warn!(memory_id = %row.memory_id, "unknown memory index operation");
                 failed = true;
@@ -192,13 +213,15 @@ async fn drain_reembedded(
 async fn reembed_and_upsert(
     index: &dyn MemoryVectorIndex,
     embedder: &dyn PorqueEmbedder,
-    memory_texts: &HashMap<Uuid, String>,
+    sources: &HashMap<Uuid, OutboxMemorySource>,
     row: &IndexOutboxItem,
 ) -> Result<(), PorqueMemoryError> {
-    let text = memory_texts.get(&row.memory_id).ok_or_else(|| {
+    let source = sources.get(&row.memory_id).ok_or_else(|| {
         PorqueMemoryError::InvalidState("memory index source is missing".to_string())
     })?;
-    let vector = embedder.embed(text).await?;
+    AgentScope::from_db_key(&source.agent_id)?;
+
+    let vector = embedder.embed(&source.text).await?;
     if vector.len() != index.dimensions() {
         return Err(PorqueMemoryError::InvalidState(
             "embedded vector dimensions differ from index".to_string(),
@@ -208,6 +231,17 @@ async fn reembed_and_upsert(
     let object = payload.as_object_mut().ok_or_else(|| {
         PorqueMemoryError::InvalidState("memory index payload must be an object".to_string())
     })?;
+    if let Some(existing_agent) = object.get("agent_id").and_then(Value::as_str) {
+        if existing_agent != source.agent_id {
+            return Err(PorqueMemoryError::InvalidState(
+                "memory index payload agent_id mismatch".to_string(),
+            ));
+        }
+    }
+    object.insert(
+        "agent_id".to_string(),
+        Value::String(source.agent_id.clone()),
+    );
     object.insert("embedding".to_string(), serde_json::json!(vector));
     index
         .upsert_memory_vector(row.memory_id, vector, Value::Object(object.clone()))
@@ -223,7 +257,7 @@ mod tests {
 
     struct MockStore {
         pending: Vec<IndexOutboxItem>,
-        texts: HashMap<Uuid, String>,
+        sources: HashMap<Uuid, OutboxMemorySource>,
         marked: Mutex<Vec<i64>>,
     }
 
@@ -233,11 +267,11 @@ mod tests {
             Ok(self.pending.clone())
         }
 
-        async fn memory_texts(
+        async fn memory_sources(
             &self,
             _ids: &[Uuid],
-        ) -> Result<HashMap<Uuid, String>, PorqueMemoryError> {
-            Ok(self.texts.clone())
+        ) -> Result<HashMap<Uuid, OutboxMemorySource>, PorqueMemoryError> {
+            Ok(self.sources.clone())
         }
 
         async fn mark_processed(&self, row_ids: &[i64]) -> Result<(), PorqueMemoryError> {
@@ -252,13 +286,14 @@ mod tests {
     struct MockIndex {
         dims: usize,
         failures: HashSet<Uuid>,
-        upserts: Mutex<Vec<(Uuid, Vec<f32>)>>,
+        upserts: Mutex<Vec<(Uuid, Vec<f32>, Value)>>,
     }
 
     #[async_trait]
     impl MemoryVectorIndex for MockIndex {
         async fn search_similar(
             &self,
+            _scope: &AgentScope,
             _vector: &[f32],
             _limit: usize,
         ) -> Result<Vec<Uuid>, PorqueMemoryError> {
@@ -269,7 +304,7 @@ mod tests {
             &self,
             id: Uuid,
             vector: Vec<f32>,
-            _payload: Value,
+            payload: Value,
         ) -> Result<(), PorqueMemoryError> {
             if self.failures.contains(&id) {
                 return Err(PorqueMemoryError::InvalidState(
@@ -277,8 +312,8 @@ mod tests {
                 ));
             }
             match self.upserts.lock() {
-                Ok(mut upserts) => upserts.push((id, vector)),
-                Err(poisoned) => poisoned.into_inner().push((id, vector)),
+                Ok(mut upserts) => upserts.push((id, vector, payload)),
+                Err(poisoned) => poisoned.into_inner().push((id, vector, payload)),
             }
             Ok(())
         }
@@ -312,12 +347,22 @@ mod tests {
         }
     }
 
-    fn upsert_row(id: i64, memory_id: Uuid) -> IndexOutboxItem {
+    fn upsert_row(id: i64, memory_id: Uuid, agent_id: &str) -> IndexOutboxItem {
         IndexOutboxItem {
             id,
             memory_id,
             op: "upsert".to_string(),
-            payload: serde_json::json!({"embedding": [0.0, 0.0, 0.0]}),
+            payload: serde_json::json!({
+                "agent_id": agent_id,
+                "embedding": [0.0, 0.0, 0.0]
+            }),
+        }
+    }
+
+    fn source(agent_id: &str, text: &str) -> OutboxMemorySource {
+        OutboxMemorySource {
+            agent_id: agent_id.to_string(),
+            text: text.to_string(),
         }
     }
 
@@ -328,7 +373,7 @@ mod tests {
         }
     }
 
-    fn upserts(index: &MockIndex) -> Vec<(Uuid, Vec<f32>)> {
+    fn upserts(index: &MockIndex) -> Vec<(Uuid, Vec<f32>, Value)> {
         match index.upserts.lock() {
             Ok(upserts) => upserts.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -336,11 +381,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reembeds_and_marks_successful_rows() {
+    async fn reembeds_injects_agent_id_and_marks_successful_rows() {
         let memory_id = Uuid::new_v4();
         let store = MockStore {
-            pending: vec![upsert_row(7, memory_id)],
-            texts: HashMap::from([(memory_id, "remembered fact".to_string())]),
+            pending: vec![IndexOutboxItem {
+                id: 7,
+                memory_id,
+                op: "upsert".to_string(),
+                payload: serde_json::json!({"embedding": [0.0, 0.0, 0.0]}),
+            }],
+            sources: HashMap::from([(memory_id, source("bot:alpha", "remembered fact"))]),
             marked: Mutex::new(Vec::new()),
         };
         let index = MockIndex {
@@ -353,14 +403,68 @@ mod tests {
             output_dims: 3,
         };
 
-        let result = drain_reembedded(&store, &index, &embedder, 64).await;
-
-        match result {
-            Ok(processed) => assert_eq!(processed, 1),
-            Err(error) => panic!("drain failed: {error}"),
-        }
+        let processed = drain_reembedded(&store, &index, &embedder, 64)
+            .await
+            .expect("drain succeeded");
+        assert_eq!(processed, 1);
         assert_eq!(marked(&store), [7]);
-        assert_eq!(upserts(&index), [(memory_id, vec![0.25, 0.25, 0.25])]);
+        let items = upserts(&index);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0, memory_id);
+        assert_eq!(items[0].1, vec![0.25, 0.25, 0.25]);
+        assert_eq!(items[0].2["agent_id"], serde_json::json!("bot:alpha"));
+    }
+
+    #[tokio::test]
+    async fn rejects_payload_agent_id_mismatch() {
+        let memory_id = Uuid::new_v4();
+        let store = MockStore {
+            pending: vec![upsert_row(1, memory_id, "owner")],
+            sources: HashMap::from([(memory_id, source("bot:alpha", "fact"))]),
+            marked: Mutex::new(Vec::new()),
+        };
+        let index = MockIndex {
+            dims: 3,
+            failures: HashSet::new(),
+            upserts: Mutex::new(Vec::new()),
+        };
+        let embedder = MockEmbedder {
+            declared_dims: 3,
+            output_dims: 3,
+        };
+
+        assert!(drain_reembedded(&store, &index, &embedder, 64)
+            .await
+            .is_err());
+        assert!(marked(&store).is_empty());
+        assert!(upserts(&index).is_empty());
+    }
+
+    #[tokio::test]
+    async fn upsert_payload_vector_requires_valid_agent_id() {
+        let index = MockIndex {
+            dims: 3,
+            failures: HashSet::new(),
+            upserts: Mutex::new(Vec::new()),
+        };
+        let memory_id = Uuid::new_v4();
+        let missing = upsert_payload_vector(
+            &index,
+            memory_id,
+            serde_json::json!({"embedding": [0.1, 0.2, 0.3]}),
+            3,
+        )
+        .await;
+        assert!(missing.is_err());
+
+        let reserved = upsert_payload_vector(
+            &index,
+            memory_id,
+            serde_json::json!({"agent_id": "bot:owner", "embedding": [0.1, 0.2, 0.3]}),
+            3,
+        )
+        .await;
+        assert!(reserved.is_err());
     }
 
     #[tokio::test]
@@ -368,10 +472,13 @@ mod tests {
         let successful_id = Uuid::new_v4();
         let failed_id = Uuid::new_v4();
         let store = MockStore {
-            pending: vec![upsert_row(1, successful_id), upsert_row(2, failed_id)],
-            texts: HashMap::from([
-                (successful_id, "first".to_string()),
-                (failed_id, "second".to_string()),
+            pending: vec![
+                upsert_row(1, successful_id, "owner"),
+                upsert_row(2, failed_id, "owner"),
+            ],
+            sources: HashMap::from([
+                (successful_id, source("owner", "first")),
+                (failed_id, source("owner", "second")),
             ]),
             marked: Mutex::new(Vec::new()),
         };
@@ -389,15 +496,18 @@ mod tests {
             .await
             .is_err());
         assert_eq!(marked(&store), [1]);
-        assert_eq!(upserts(&index), [(successful_id, vec![0.25, 0.25, 0.25])]);
+        let items = upserts(&index);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0, successful_id);
+        assert_eq!(items[0].1, vec![0.25, 0.25, 0.25]);
     }
 
     #[tokio::test]
     async fn dimension_mismatch_keeps_all_rows_pending() {
         let memory_id = Uuid::new_v4();
         let store = MockStore {
-            pending: vec![upsert_row(1, memory_id)],
-            texts: HashMap::from([(memory_id, "fact".to_string())]),
+            pending: vec![upsert_row(1, memory_id, "owner")],
+            sources: HashMap::from([(memory_id, source("owner", "fact"))]),
             marked: Mutex::new(Vec::new()),
         };
         let index = MockIndex {

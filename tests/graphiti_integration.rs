@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use porque::config::PorqueConfig;
 use porque::graphiti::{build_graph_context, messages_for_turn, GraphContextSource};
+use porque::{AgentId, AgentScope};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -24,7 +25,10 @@ async fn graphiti_health_fetch_and_ingest_roundtrip() {
 
     client.healthcheck().await.expect("graphiti healthcheck");
 
-    let group_id = Uuid::new_v4().to_string();
+    let bot_suffix = &Uuid::new_v4().simple().to_string()[..12];
+    let scope = AgentScope::Bot(AgentId::new(format!("it-{bot_suffix}")).expect("valid bot id"));
+    let group_id = scope.graphiti_group_id().into_owned();
+    assert!(!group_id.contains(':'));
     let turn_id = Uuid::new_v4();
     let user_input = "Integration test: the stack uses Restate for orchestration.";
     let assistant = "Acknowledged — Restate orchestration noted.";

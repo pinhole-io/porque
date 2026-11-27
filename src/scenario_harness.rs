@@ -42,6 +42,7 @@ use crate::memory::{
     RetrievalMarkdownConfig, RetrievalOutput, RetrievalQuery, RetrieveOpts, ScoredMemory,
 };
 use crate::run_memory_migrations;
+use crate::scope::AgentScope;
 use crate::storage::traits::{
     ContradictionResolve, HotContextCache, PorqueMemoryStore, UpsertContradictionEntry, UpsertGoal,
     UpsertMemory, UpsertMemoryEdge, WarmPathBlobCache,
@@ -147,6 +148,7 @@ struct SeedIds {
 
 #[derive(Clone)]
 struct Harness {
+    scope: AgentScope,
     store: Arc<PostgresMemoryStore>,
     vector: Arc<dyn MemoryVectorIndex + Send + Sync>,
     hints: Arc<dyn HotContextCache + Send + Sync>,
@@ -211,13 +213,11 @@ impl Harness {
         label: &str,
         q: RetrievalQuery,
         mut opts: RetrieveOpts,
-        use_redis_hints: bool,
-        hint_ids: &[Uuid],
+        hint_ids: Option<&[Uuid]>,
         verbose: bool,
     ) -> Result<(RetrievalOutput, usize), PorqueMemoryError> {
-        if use_redis_hints && self.redis_url.is_some() {
-            self.set_redis_hints(hint_ids, opts.warm_cache_ttl_secs)
-                .await?;
+        if let Some(ids) = hint_ids.filter(|_| self.redis_url.is_some()) {
+            self.set_redis_hints(ids, opts.warm_cache_ttl_secs).await?;
             opts.redis_hint_key = Some(self.redis_hint_key.clone());
         } else {
             opts.redis_hint_key = None;
@@ -225,7 +225,7 @@ impl Harness {
 
         let retriever = self.retriever();
         let (out, logs) = retriever
-            .retrieve(&q, Uuid::new_v4(), self.session_id, opts)
+            .retrieve(&self.scope, &q, Uuid::new_v4(), self.session_id, opts)
             .await?;
 
         println!(
@@ -310,12 +310,14 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
     let redis_hint_key = format!("agent_scenario:{run_scope}");
     let session_id = Some(Uuid::new_v4());
 
+    let scope = AgentScope::Owner;
     println!(
         "\n=== Turn -1 · Seed (profile, goals, memories, contradiction, temporal, vector) ==="
     );
-    let ids = seed_world(store.as_ref(), &vector, &ctx_token, run_scope, dims).await?;
+    let ids = seed_world(store.as_ref(), &scope, &vector, &ctx_token, run_scope, dims).await?;
 
     let harness = Harness {
+        scope,
         store: store.clone(),
         vector,
         hints,
@@ -356,8 +358,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "baseline retrieve",
                         q,
                         harness.base_opts(),
-                        true,
-                        &hint_default,
+                        Some(&hint_default[..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -377,14 +378,14 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "reinforce prep (same query)",
                         q,
                         harness.base_opts(),
-                        true,
-                        &hint_default,
+                        Some(&hint_default[..]),
                         false,
                     )
                     .await?;
                 for sm in out.items.iter().take(3) {
                     reinforce_pathway(
                         harness.store.as_ref(),
+                        &harness.scope,
                         sm.memory.id,
                         PathwayOutcome::Retrieved,
                         None,
@@ -411,8 +412,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "explicit Detailed (pattern cluster)",
                         q,
                         harness.base_opts(),
-                        true,
-                        &hint_default,
+                        Some(&hint_default[..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -432,8 +432,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "explicit Concise (pattern cluster)",
                         q,
                         harness.base_opts(),
-                        true,
-                        &hint_default,
+                        Some(&hint_default[..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -454,8 +453,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "domain mismatch (security query)",
                         q,
                         harness.base_opts(),
-                        true,
-                        &hint_default,
+                        Some(&hint_default[..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -476,8 +474,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "active_goal_ids = goal B only",
                         q,
                         harness.base_opts(),
-                        true,
-                        &hint_default,
+                        Some(&hint_default[..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -485,6 +482,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
             6 => {
                 reinforce_pathway(
                     harness.store.as_ref(),
+                    &harness.scope,
                     ids.exec_pattern,
                     PathwayOutcome::Ignored,
                     None,
@@ -501,6 +499,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                 let corr = Uuid::new_v4();
                 reinforce_pathway(
                     harness.store.as_ref(),
+                    &harness.scope,
                     ids.vector_fact,
                     PathwayOutcome::MissedButNeeded,
                     None,
@@ -513,6 +512,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
             8 => {
                 reinforce_pathway(
                     harness.store.as_ref(),
+                    &harness.scope,
                     ids.stack_fact,
                     PathwayOutcome::RetrievedCorrected,
                     Some(InsertSuccessorHint {
@@ -546,8 +546,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "post-correction · include_non_stable",
                         q,
                         o,
-                        true,
-                        &hint_default,
+                        Some(&hint_default[..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -569,8 +568,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "same query · exclude non-stable",
                         q,
                         o,
-                        true,
-                        &hint_default,
+                        Some(&hint_default[..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -592,8 +590,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "surface restructuring row",
                         q,
                         o,
-                        true,
-                        &hint_default,
+                        Some(&hint_default[..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -615,8 +612,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "tight max_budget_items=3",
                         q,
                         o,
-                        true,
-                        &hint_default,
+                        Some(&hint_default[..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -638,8 +634,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "low minimum_loaded → lexical fallback",
                         q,
                         o,
-                        true,
-                        &[],
+                        Some(&[][..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -659,8 +654,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "artifact + facts",
                         q,
                         harness.base_opts(),
-                        false,
-                        &[],
+                        None,
                         cfg.verbose,
                     )
                     .await?;
@@ -680,8 +674,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "contradiction pair · active tension",
                         q,
                         harness.base_opts(),
-                        true,
-                        &[ids.sla_strict, ids.sla_relaxed],
+                        Some(&[ids.sla_strict, ids.sla_relaxed][..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -690,6 +683,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                 harness
                     .store
                     .resolve_contradiction_record(
+                        &harness.scope,
                         ids.contradiction_id,
                         ContradictionResolve {
                             resolution: Some(
@@ -716,8 +710,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "post-resolve · both SLA facts may rank",
                         q,
                         harness.base_opts(),
-                        true,
-                        &[ids.sla_strict, ids.sla_relaxed],
+                        Some(&[ids.sla_strict, ids.sla_relaxed][..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -737,30 +730,32 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "project overlap gate (charlotte-only query)",
                         q,
                         harness.base_opts(),
-                        true,
-                        &[],
+                        Some(&[][..]),
                         cfg.verbose,
                     )
                     .await?;
             }
             19 => {
-                let nv = match harness.store.fetch_latest_profile().await? {
+                let nv = match harness.store.fetch_latest_profile(&harness.scope).await? {
                     Some(p) => p.version.max(1) + 1,
                     None => 1,
                 };
                 harness
                     .store
-                    .insert_profile_version(InsertProfileVersion {
-                        id: None,
-                        version: nv,
-                        profile_data: json!({
-                            "working_style_notes": "Prefers citations to memory ids when answering.",
-                            "scenario": "agent_scenario_demo_midrun",
-                            "turn": turn,
-                        }),
-                        derived_from: vec![],
-                        supersedes_id: None,
-                    })
+                    .insert_profile_version(
+                        &harness.scope,
+                        InsertProfileVersion {
+                            id: None,
+                            version: nv,
+                            profile_data: json!({
+                                "working_style_notes": "Prefers citations to memory ids when answering.",
+                                "scenario": "agent_scenario_demo_midrun",
+                                "turn": turn,
+                            }),
+                            derived_from: vec![],
+                            supersedes_id: None,
+                        },
+                    )
                     .await?;
                 let q = harness.mk_query(
                     "profile aware answer style porque",
@@ -776,8 +771,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "new profile version (warm-cache write-through)",
                         q,
                         harness.base_opts(),
-                        false,
-                        &[],
+                        None,
                         cfg.verbose,
                     )
                     .await?;
@@ -790,26 +784,29 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                 let embed64: Vec<f64> = embed.iter().map(|x| f64::from(*x)).collect();
                 let mid_vec = harness
                     .store
-                    .upsert_memory(UpsertMemory {
-                        id: None,
-                        content: format!(
-                            "Mid-run vector-backed fact Kafka outbox pacing {ctx_token}."
-                        ),
-                        summary: Some("midrun_index".into()),
-                        memory_type: MemoryType::Fact,
-                        valid_from: Some(Utc::now()),
-                        valid_until: None,
-                        confidence: 0.88,
-                        importance: 0.62,
-                        applies_when: None,
-                        projects: vec!["porque".into()],
-                        domain: Some("infra".into()),
-                        supersedes_id: None,
-                        source_turn_id: None,
-                        state: "stable".into(),
-                        qdrant_payload: json!({ "embedding": embed64 }),
-                        enqueue_index: true,
-                    })
+                    .upsert_memory(
+                        &harness.scope,
+                        UpsertMemory {
+                            id: None,
+                            content: format!(
+                                "Mid-run vector-backed fact Kafka outbox pacing {ctx_token}."
+                            ),
+                            summary: Some("midrun_index".into()),
+                            memory_type: MemoryType::Fact,
+                            valid_from: Some(Utc::now()),
+                            valid_until: None,
+                            confidence: 0.88,
+                            importance: 0.62,
+                            applies_when: None,
+                            projects: vec!["porque".into()],
+                            domain: Some("infra".into()),
+                            supersedes_id: None,
+                            source_turn_id: None,
+                            state: "stable".into(),
+                            qdrant_payload: json!({ "embedding": embed64 }),
+                            enqueue_index: true,
+                        },
+                    )
                     .await?;
                 drain_memory_outbox(harness.store.as_ref(), harness.vector.as_ref(), 32).await?;
                 println!(
@@ -831,8 +828,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "vector hit after mid-run upsert",
                         q,
                         harness.base_opts(),
-                        false,
-                        &[],
+                        None,
                         cfg.verbose,
                     )
                     .await?;
@@ -840,6 +836,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
             21 => {
                 reinforce_pathway(
                     harness.store.as_ref(),
+                    &harness.scope,
                     ids.alt_pattern,
                     PathwayOutcome::Ignored,
                     None,
@@ -870,8 +867,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "opts: omit profile · max_goal_items=0",
                         q,
                         o,
-                        false,
-                        &[],
+                        None,
                         cfg.verbose,
                     )
                     .await?;
@@ -893,8 +889,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "broken lexical snippet (vector + hints only)",
                         q,
                         o,
-                        true,
-                        &hint_default,
+                        Some(&hint_default[..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -914,14 +909,14 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "reinforce top-5 Retrieved",
                         q,
                         harness.base_opts(),
-                        true,
-                        &hint_default,
+                        Some(&hint_default[..]),
                         false,
                     )
                     .await?;
                 for sm in out.items.iter().take(5) {
                     reinforce_pathway(
                         harness.store.as_ref(),
+                        &harness.scope,
                         sm.memory.id,
                         PathwayOutcome::Retrieved,
                         None,
@@ -935,6 +930,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
             25 => {
                 reinforce_pathway(
                     harness.store.as_ref(),
+                    &harness.scope,
                     ids.artifact,
                     PathwayOutcome::MissedButNeeded,
                     None,
@@ -959,8 +955,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "final rich retrieve (goals+patterns+facts)",
                         q,
                         harness.base_opts(),
-                        true,
-                        &hint_default,
+                        Some(&hint_default[..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -969,6 +964,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                 // second correction on SLA fact (no new contradiction row required)
                 reinforce_pathway(
                     harness.store.as_ref(),
+                    &harness.scope,
                     ids.sla_relaxed,
                     PathwayOutcome::RetrievedCorrected,
                     Some(InsertSuccessorHint {
@@ -1000,8 +996,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "after SLA correction · non-stable on",
                         q,
                         o,
-                        true,
-                        &hint_default,
+                        Some(&hint_default[..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -1022,8 +1017,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "planning mode envelope",
                         q,
                         harness.base_opts(),
-                        true,
-                        &hint_default,
+                        Some(&hint_default[..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -1047,8 +1041,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "wide similarity + fallback ceilings",
                         q,
                         o,
-                        harness.redis_url.is_some(),
-                        &hint_default,
+                        harness.redis_url.is_some().then_some(&hint_default[..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -1069,8 +1062,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "lexical tombstone drill (mostly post-filter)",
                         q,
                         harness.base_opts(),
-                        false,
-                        &[],
+                        None,
                         cfg.verbose,
                     )
                     .await?;
@@ -1090,8 +1082,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "future-effective temporal probe",
                         q,
                         harness.base_opts(),
-                        false,
-                        &[],
+                        None,
                         cfg.verbose,
                     )
                     .await?;
@@ -1099,15 +1090,19 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
             33 => {
                 harness
                     .store
-                    .upsert_goal(UpsertGoal {
-                        id: Some(ids.goal_a),
-                        statement: "[scenario v2] Ship Porque retrieval in prod with strict superglue QA gates."
-                            .into(),
-                        goal_type: "milestone".into(),
-                        status: "active".into(),
-                        confidence: 0.93,
-                        derived_from: vec![],
-                    })
+                    .upsert_goal(
+                        &harness.scope,
+                        UpsertGoal {
+                            id: Some(ids.goal_a),
+                            statement:
+                                "[scenario v2] Ship Porque retrieval in prod with strict superglue QA gates."
+                                    .into(),
+                            goal_type: "milestone".into(),
+                            status: "active".into(),
+                            confidence: 0.93,
+                            derived_from: vec![],
+                        },
+                    )
                     .await?;
                 let q = harness.mk_query(
                     "superglue qa gates porque rollout milestone production",
@@ -1123,8 +1118,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "mid-run upsert_goal · post-goal-edit retrieve (warm goals cache)",
                         q,
                         harness.base_opts(),
-                        false,
-                        &[],
+                        None,
                         cfg.verbose,
                     )
                     .await?;
@@ -1132,12 +1126,15 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
             34 => {
                 harness
                     .store
-                    .upsert_memory_edge(UpsertMemoryEdge {
-                        from_id: ids.vector_fact,
-                        to_id: ids.stack_fact,
-                        edge_type: MemoryEdgeType::Supports,
-                        weight: 0.92,
-                    })
+                    .upsert_memory_edge(
+                        &harness.scope,
+                        UpsertMemoryEdge {
+                            from_id: ids.vector_fact,
+                            to_id: ids.stack_fact,
+                            edge_type: MemoryEdgeType::Supports,
+                            weight: 0.92,
+                        },
+                    )
                     .await?;
                 let q = harness.mk_query(
                     "embedding row supports Postgres-first stack layering porque retrieval",
@@ -1153,8 +1150,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         "Supports edge vector_fact→stack_fact · retrieve",
                         q,
                         harness.base_opts(),
-                        true,
-                        &[ids.vector_fact, ids.stack_fact],
+                        Some(&[ids.vector_fact, ids.stack_fact][..]),
                         cfg.verbose,
                     )
                     .await?;
@@ -1213,8 +1209,8 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         &format!("extreme burst {sub}/3"),
                         q,
                         o,
-                        cfg.push_limits && (k / 17 + sub as usize) % 2 != 0,
-                        &hint_refs,
+                        (cfg.push_limits && (k / 17 + sub as usize) % 2 != 0)
+                            .then_some(hint_refs.as_slice()),
                         cfg.verbose,
                     )
                     .await?;
@@ -1251,22 +1247,31 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                 },
                 q,
                 o,
-                if cfg.push_limits {
+                (if cfg.push_limits {
                     k % 4 != 0
                 } else {
                     k % 5 != 0
-                },
-                &hint_refs,
+                })
+                .then_some(hint_refs.as_slice()),
                 cfg.verbose,
             )
             .await?;
 
         if cfg.push_limits {
-            stress_reinforce_push(k, &out, &ids, &harness.store, harness.session_id).await?;
+            stress_reinforce_push(
+                k,
+                &out,
+                &ids,
+                &harness.store,
+                &harness.scope,
+                harness.session_id,
+            )
+            .await?;
         } else if k % 2 == 0 {
             if let Some(first) = out.items.first() {
                 reinforce_pathway(
                     harness.store.as_ref(),
+                    &harness.scope,
                     first.memory.id,
                     PathwayOutcome::Retrieved,
                     None,
@@ -1364,31 +1369,34 @@ async fn spam_indexed_batch(
         let emb64: Vec<f64> = emb.iter().map(|x| f64::from(*x)).collect();
         let id = harness
             .store
-            .upsert_memory(UpsertMemory {
-                id: None,
-                content: format!(
-                    "Stress noise fact {} throughput batch snapshot {seed}.",
-                    harness.ctx_token
-                ),
-                summary: Some("spam".into()),
-                memory_type: MemoryType::Fact,
-                valid_from: Some(Utc::now()),
-                valid_until: None,
-                confidence: 0.82,
-                importance: (0.4_f32 + ((i % 7) as f32) * 0.06).clamp(0.0, 1.0),
-                applies_when: None,
-                projects: vec!["porque".into()],
-                domain: Some("infra".into()),
-                supersedes_id: None,
-                source_turn_id: None,
-                state: if i % 11 == 0 {
-                    "restructuring".into()
-                } else {
-                    "stable".into()
+            .upsert_memory(
+                &harness.scope,
+                UpsertMemory {
+                    id: None,
+                    content: format!(
+                        "Stress noise fact {} throughput batch snapshot {seed}.",
+                        harness.ctx_token
+                    ),
+                    summary: Some("spam".into()),
+                    memory_type: MemoryType::Fact,
+                    valid_from: Some(Utc::now()),
+                    valid_until: None,
+                    confidence: 0.82,
+                    importance: (0.4_f32 + ((i % 7) as f32) * 0.06).clamp(0.0, 1.0),
+                    applies_when: None,
+                    projects: vec!["porque".into()],
+                    domain: Some("infra".into()),
+                    supersedes_id: None,
+                    source_turn_id: None,
+                    state: if i % 11 == 0 {
+                        "restructuring".into()
+                    } else {
+                        "stable".into()
+                    },
+                    qdrant_payload: json!({ "embedding": emb64 }),
+                    enqueue_index: true,
                 },
-                qdrant_payload: json!({ "embedding": emb64 }),
-                enqueue_index: true,
-            })
+            )
             .await?;
         stress_ids.push(id);
         const POOL_CAP: usize = 384;
@@ -1411,6 +1419,7 @@ async fn stress_reinforce_push(
     out: &RetrievalOutput,
     ids: &SeedIds,
     store: &PostgresMemoryStore,
+    scope: &AgentScope,
     sid: Option<Uuid>,
 ) -> Result<(), PorqueMemoryError> {
     match k % 11 {
@@ -1419,6 +1428,7 @@ async fn stress_reinforce_push(
             if let Some(sm) = out.items.get(k % n) {
                 reinforce_pathway(
                     store,
+                    scope,
                     sm.memory.id,
                     PathwayOutcome::Retrieved,
                     None,
@@ -1439,12 +1449,22 @@ async fn stress_reinforce_push(
             } else {
                 ids.exec_pattern
             };
-            reinforce_pathway(store, target, PathwayOutcome::Ignored, None, None, sid).await?;
+            reinforce_pathway(
+                store,
+                scope,
+                target,
+                PathwayOutcome::Ignored,
+                None,
+                None,
+                sid,
+            )
+            .await?;
             println!("    → push stress Ignored pattern id={}", short_id(target));
         }
         4 => {
             reinforce_pathway(
                 store,
+                scope,
                 ids.artifact,
                 PathwayOutcome::MissedButNeeded,
                 None,
@@ -1461,6 +1481,7 @@ async fn stress_reinforce_push(
             if let Some(sm) = out.items.first() {
                 reinforce_pathway(
                     store,
+                    scope,
                     sm.memory.id,
                     PathwayOutcome::Ignored,
                     None,
@@ -1479,6 +1500,7 @@ async fn stress_reinforce_push(
             if let Some(sm) = out.items.get((k / 2) % n) {
                 reinforce_pathway(
                     store,
+                    scope,
                     sm.memory.id,
                     PathwayOutcome::Retrieved,
                     None,
@@ -1500,333 +1522,383 @@ const SCRIPTED_TURNS: usize = 35;
 
 async fn seed_world(
     store: &PostgresMemoryStore,
+    scope: &AgentScope,
     vector: &Arc<dyn MemoryVectorIndex + Send + Sync>,
     ctx_token: &str,
     _run_scope: Uuid,
     dims: usize,
 ) -> Result<SeedIds, PorqueMemoryError> {
-    let next_profile_ver = match store.fetch_latest_profile().await? {
+    let next_profile_ver = match store.fetch_latest_profile(scope).await? {
         Some(p) => p.version.max(1) + 1,
         None => 1,
     };
 
     store
-        .insert_profile_version(InsertProfileVersion {
-            id: None,
-            version: next_profile_ver,
-            profile_data: json!({
-                "working_style_notes": "User wants concrete stack facts and brief answers in execution mode.",
-                "scenario": "agent_scenario_demo"
-            }),
-            derived_from: vec![],
-            supersedes_id: None,
-        })
+        .insert_profile_version(
+            scope,
+            InsertProfileVersion {
+                id: None,
+                version: next_profile_ver,
+                profile_data: json!({
+                    "working_style_notes": "User wants concrete stack facts and brief answers in execution mode.",
+                    "scenario": "agent_scenario_demo"
+                }),
+                derived_from: vec![],
+                supersedes_id: None,
+            },
+        )
         .await?;
 
     let goal_a = store
-        .upsert_goal(UpsertGoal {
-            id: Some(Uuid::new_v4()),
-            statement: "Ship Porque memory retrieval in production".into(),
-            goal_type: "milestone".into(),
-            status: "active".into(),
-            confidence: 0.92,
-            derived_from: vec![],
-        })
+        .upsert_goal(
+            scope,
+            UpsertGoal {
+                id: Some(Uuid::new_v4()),
+                statement: "Ship Porque memory retrieval in production".into(),
+                goal_type: "milestone".into(),
+                status: "active".into(),
+                confidence: 0.92,
+                derived_from: vec![],
+            },
+        )
         .await?;
 
     let goal_b = store
-        .upsert_goal(UpsertGoal {
-            id: Some(Uuid::new_v4()),
-            statement: "Harden observability for memory pathway metrics".into(),
-            goal_type: "quality".into(),
-            status: "active".into(),
-            confidence: 0.88,
-            derived_from: vec![],
-        })
+        .upsert_goal(
+            scope,
+            UpsertGoal {
+                id: Some(Uuid::new_v4()),
+                statement: "Harden observability for memory pathway metrics".into(),
+                goal_type: "quality".into(),
+                status: "active".into(),
+                confidence: 0.88,
+                derived_from: vec![],
+            },
+        )
         .await?;
 
     let stack_fact = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!(
-                "FACT: Porque persistence is Postgres-first; semantic index is optional Qdrant. {ctx_token}",
-            ),
-            summary: Some("stack".into()),
-            memory_type: MemoryType::Fact,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.94,
-            importance: 0.82,
-            applies_when: None,
-            projects: vec!["porque".into()],
-            domain: Some("infra".into()),
-            supersedes_id: None,
+        .upsert_memory(
+            scope,
+            UpsertMemory {
+                id: None,
+                content: format!(
+                    "FACT: Porque persistence is Postgres-first; semantic index is optional Qdrant. {ctx_token}",
+                ),
+                summary: Some("stack".into()),
+                memory_type: MemoryType::Fact,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.94,
+                importance: 0.82,
+                applies_when: None,
+                projects: vec!["porque".into()],
+                domain: Some("infra".into()),
+                supersedes_id: None,
                 source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     let prior_interaction = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!(
-                "Prior session: aligned on Postgres + Redis for hot hints; discussed Qdrant for vectors {ctx_token}."
-            ),
-            summary: None,
-            memory_type: MemoryType::Interaction,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.87,
-            importance: 0.65,
-            applies_when: None,
-            projects: vec!["porque".into()],
-            domain: Some("infra".into()),
-            supersedes_id: None,
+        .upsert_memory(
+            scope,
+            UpsertMemory {
+                id: None,
+                content: format!(
+                    "Prior session: aligned on Postgres + Redis for hot hints; discussed Qdrant for vectors {ctx_token}."
+                ),
+                summary: None,
+                memory_type: MemoryType::Interaction,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.87,
+                importance: 0.65,
+                applies_when: None,
+                projects: vec!["porque".into()],
+                domain: Some("infra".into()),
+                supersedes_id: None,
                 source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     let exec_pattern = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: "Pattern: prefers terse actionable answers when operating in execution mode."
-                .into(),
-            summary: None,
-            memory_type: MemoryType::Pattern,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.86,
-            importance: 0.7,
-            applies_when: Some(json!({
-                "modes": ["execution"],
-                "topic_keywords": [],
-                "domains": ["infra"],
-                "preference_group": "voice_cluster"
-            })),
-            projects: vec![],
-            domain: Some("style".into()),
-            supersedes_id: None,
-            source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+        .upsert_memory(
+            scope,
+            UpsertMemory {
+                id: None,
+                content:
+                    "Pattern: prefers terse actionable answers when operating in execution mode."
+                        .into(),
+                summary: None,
+                memory_type: MemoryType::Pattern,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.86,
+                importance: 0.7,
+                applies_when: Some(json!({
+                    "modes": ["execution"],
+                    "topic_keywords": [],
+                    "domains": ["infra"],
+                    "preference_group": "voice_cluster"
+                })),
+                projects: vec![],
+                domain: Some("style".into()),
+                supersedes_id: None,
+                source_turn_id: None,
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     let alt_pattern = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content:
-                "Pattern: prefers long thorough explanations with tradeoffs in execution mode."
-                    .into(),
-            summary: None,
-            memory_type: MemoryType::Pattern,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.85,
-            importance: 0.69,
-            applies_when: Some(json!({
-                "modes": ["execution"],
-                "topic_keywords": [],
-                "domains": ["infra"],
-                "preference_group": "voice_cluster"
-            })),
-            projects: vec![],
-            domain: Some("style".into()),
-            supersedes_id: None,
-            source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+        .upsert_memory(
+            scope,
+            UpsertMemory {
+                id: None,
+                content:
+                    "Pattern: prefers long thorough explanations with tradeoffs in execution mode."
+                        .into(),
+                summary: None,
+                memory_type: MemoryType::Pattern,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.85,
+                importance: 0.69,
+                applies_when: Some(json!({
+                    "modes": ["execution"],
+                    "topic_keywords": [],
+                    "domains": ["infra"],
+                    "preference_group": "voice_cluster"
+                })),
+                projects: vec![],
+                domain: Some("style".into()),
+                supersedes_id: None,
+                source_turn_id: None,
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     store
-        .upsert_memory_edge(UpsertMemoryEdge {
-            from_id: exec_pattern,
-            to_id: stack_fact,
-            edge_type: MemoryEdgeType::RelatesTo,
-            weight: 0.85,
-        })
+        .upsert_memory_edge(
+            scope,
+            UpsertMemoryEdge {
+                from_id: exec_pattern,
+                to_id: stack_fact,
+                edge_type: MemoryEdgeType::RelatesTo,
+                weight: 0.85,
+            },
+        )
         .await?;
 
     let embed_fact: Vec<f32> = fake_embedding(&format!("porque postgres qdrant {ctx_token}"), dims);
     let embed_fact64: Vec<f64> = embed_fact.iter().map(|x| f64::from(*x)).collect();
 
     let vector_fact = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!("Embedding-backed fact row for similarity channel {ctx_token}."),
-            summary: None,
-            memory_type: MemoryType::Fact,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.9,
-            importance: 0.55,
-            applies_when: None,
-            projects: vec![],
-            domain: Some("infra".into()),
-            supersedes_id: None,
-            source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({ "embedding": embed_fact64 }),
-            enqueue_index: true,
-        })
+        .upsert_memory(
+            scope,
+            UpsertMemory {
+                id: None,
+                content: format!("Embedding-backed fact row for similarity channel {ctx_token}."),
+                summary: None,
+                memory_type: MemoryType::Fact,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.9,
+                importance: 0.55,
+                applies_when: None,
+                projects: vec![],
+                domain: Some("infra".into()),
+                supersedes_id: None,
+                source_turn_id: None,
+                state: "stable".into(),
+                qdrant_payload: json!({ "embedding": embed_fact64 }),
+                enqueue_index: true,
+            },
+        )
         .await?;
 
     drain_memory_outbox(store, vector.as_ref(), 32).await?;
 
     let artifact = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!(
-                "Artifact codex excerpt: retrieval_log actions and reinforcement pathway outcomes (reference). {ctx_token}"
-            ),
-            summary: Some("codex".into()),
-            memory_type: MemoryType::Artifact,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.91,
-            importance: 0.72,
-            applies_when: None,
-            projects: vec!["porque".into()],
-            domain: Some("infra".into()),
-            supersedes_id: None,
+        .upsert_memory(
+            scope,
+            UpsertMemory {
+                id: None,
+                content: format!(
+                    "Artifact codex excerpt: retrieval_log actions and reinforcement pathway outcomes (reference). {ctx_token}"
+                ),
+                summary: Some("codex".into()),
+                memory_type: MemoryType::Artifact,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.91,
+                importance: 0.72,
+                applies_when: None,
+                projects: vec!["porque".into()],
+                domain: Some("infra".into()),
+                supersedes_id: None,
                 source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     let sla_strict = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!(
-                "Operational fact: Porque API SLO targets 99.95% availability monthly {ctx_token}."
-            ),
-            summary: Some("sla_strict".into()),
-            memory_type: MemoryType::Fact,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.93,
-            importance: 0.8,
-            applies_when: None,
-            projects: vec!["porque".into()],
-            domain: Some("reliability".into()),
-            supersedes_id: None,
-            source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+        .upsert_memory(
+            scope,
+            UpsertMemory {
+                id: None,
+                content: format!(
+                    "Operational fact: Porque API SLO targets 99.95% availability monthly {ctx_token}."
+                ),
+                summary: Some("sla_strict".into()),
+                memory_type: MemoryType::Fact,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.93,
+                importance: 0.8,
+                applies_when: None,
+                projects: vec!["porque".into()],
+                domain: Some("reliability".into()),
+                supersedes_id: None,
+                source_turn_id: None,
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     let sla_relaxed = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!(
-                "Operational fact: during incidents we temporarily accept 99.0% for Porque read path {ctx_token}."
-            ),
-            summary: Some("sla_relaxed".into()),
-            memory_type: MemoryType::Fact,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.89,
-            importance: 0.78,
-            applies_when: None,
-            projects: vec!["porque".into()],
-            domain: Some("reliability".into()),
-            supersedes_id: None,
+        .upsert_memory(
+            scope,
+            UpsertMemory {
+                id: None,
+                content: format!(
+                    "Operational fact: during incidents we temporarily accept 99.0% for Porque read path {ctx_token}."
+                ),
+                summary: Some("sla_relaxed".into()),
+                memory_type: MemoryType::Fact,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.89,
+                importance: 0.78,
+                applies_when: None,
+                projects: vec!["porque".into()],
+                domain: Some("reliability".into()),
+                supersedes_id: None,
                 source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     let contradiction_id = store
-        .insert_contradiction(UpsertContradictionEntry {
-            memory_a_id: sla_strict,
-            memory_b_id: sla_relaxed,
-            domain: "infra".into(),
-            state: "active".into(),
-        })
+        .insert_contradiction(
+            scope,
+            UpsertContradictionEntry {
+                memory_a_id: sla_strict,
+                memory_b_id: sla_relaxed,
+                domain: "infra".into(),
+                state: "active".into(),
+            },
+        )
         .await?;
 
     let restructuring = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!(
-                "Internal note: memory row lifecycle restructuring candidate (non-stable drill). {ctx_token}"
-            ),
-            summary: None,
-            memory_type: MemoryType::Interaction,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.72,
-            importance: 0.5,
-            applies_when: None,
-            projects: vec!["porque".into()],
-            domain: Some("infra".into()),
-            supersedes_id: None,
+        .upsert_memory(
+            scope,
+            UpsertMemory {
+                id: None,
+                content: format!(
+                    "Internal note: memory row lifecycle restructuring candidate (non-stable drill). {ctx_token}"
+                ),
+                summary: None,
+                memory_type: MemoryType::Interaction,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.72,
+                importance: 0.5,
+                applies_when: None,
+                projects: vec!["porque".into()],
+                domain: Some("infra".into()),
+                supersedes_id: None,
                 source_turn_id: None,
-            state: "restructuring".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+                state: "restructuring".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     let now = Utc::now();
     let expired_fact = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!(
-                "Expired tombstone drill fact (should filter by valid_until). {ctx_token}"
-            ),
-            summary: None,
-            memory_type: MemoryType::Fact,
-            valid_from: Some(now - Duration::days(30)),
-            valid_until: Some(now - Duration::days(1)),
-            confidence: 0.8,
-            importance: 0.4,
-            applies_when: None,
-            projects: vec!["porque".into()],
-            domain: Some("infra".into()),
-            supersedes_id: None,
-            source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+        .upsert_memory(
+            scope,
+            UpsertMemory {
+                id: None,
+                content: format!(
+                    "Expired tombstone drill fact (should filter by valid_until). {ctx_token}"
+                ),
+                summary: None,
+                memory_type: MemoryType::Fact,
+                valid_from: Some(now - Duration::days(30)),
+                valid_until: Some(now - Duration::days(1)),
+                confidence: 0.8,
+                importance: 0.4,
+                applies_when: None,
+                projects: vec!["porque".into()],
+                domain: Some("infra".into()),
+                supersedes_id: None,
+                source_turn_id: None,
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     let future_fact = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!(
-                "Future-effective fact drill (valid_from ahead of anchor). {ctx_token}"
-            ),
-            summary: None,
-            memory_type: MemoryType::Fact,
-            valid_from: Some(now + Duration::days(1)),
-            valid_until: None,
-            confidence: 0.8,
-            importance: 0.4,
-            applies_when: None,
-            projects: vec!["porque".into()],
-            domain: Some("infra".into()),
-            supersedes_id: None,
-            source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+        .upsert_memory(
+            scope,
+            UpsertMemory {
+                id: None,
+                content: format!(
+                    "Future-effective fact drill (valid_from ahead of anchor). {ctx_token}"
+                ),
+                summary: None,
+                memory_type: MemoryType::Fact,
+                valid_from: Some(now + Duration::days(1)),
+                valid_until: None,
+                confidence: 0.8,
+                importance: 0.4,
+                applies_when: None,
+                projects: vec!["porque".into()],
+                domain: Some("infra".into()),
+                supersedes_id: None,
+                source_turn_id: None,
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     println!(

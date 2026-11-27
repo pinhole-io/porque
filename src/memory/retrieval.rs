@@ -10,6 +10,7 @@ use crate::memory::{
     bucket_priority, sort_goals_by_query_order, ContradictionRecord, GoalRecord, MemoryRecord,
     MemoryState, MemoryType, RetrievalLogEntry, RetrievalQuery, ScoredMemory, UserProfileVersion,
 };
+use crate::scope::AgentScope;
 use crate::storage::{
     HotContextCache, MemoryVectorIndex, PorqueMemoryStore, PostgresMemoryStore, WarmPathBlobCache,
 };
@@ -138,20 +139,27 @@ impl MemoryRetriever {
 
     pub async fn retrieve(
         &self,
+        scope: &AgentScope,
         query: &RetrievalQuery,
         retrieval_query_id: Uuid,
         session_id: Option<Uuid>,
         opts: RetrieveOpts,
     ) -> Result<(RetrievalOutput, Vec<RetrievalLogEntry>), PorqueMemoryError> {
         let profile_snapshot = if opts.include_latest_profile {
-            Self::resolve_profile_snapshot(self.store.clone(), self.warm.clone(), &opts).await?
+            Self::resolve_profile_snapshot(self.store.clone(), scope, self.warm.clone(), &opts)
+                .await?
         } else {
             None
         };
 
-        let active_goals =
-            Self::resolve_active_goals_cached(self.store.clone(), self.warm.clone(), query, &opts)
-                .await?;
+        let active_goals = Self::resolve_active_goals_cached(
+            self.store.clone(),
+            scope,
+            self.warm.clone(),
+            query,
+            &opts,
+        )
+        .await?;
 
         let mut degraded = RetrievalDegraded::None;
         let mut sim = HashMap::<Uuid, f32>::new();
@@ -160,7 +168,7 @@ impl MemoryRetriever {
         if self.vector.is_real_index() {
             match self
                 .vector
-                .search_similar(&query.query_vector, opts.similarity_candidate_limit)
+                .search_similar(scope, &query.query_vector, opts.similarity_candidate_limit)
                 .await
             {
                 Ok(ids) => {
@@ -202,7 +210,7 @@ impl MemoryRetriever {
             }
         }
 
-        let mut memories = self.store.fetch_memories(&uniq).await?;
+        let mut memories = self.store.fetch_memories(scope, &uniq).await?;
 
         if memories.len() < opts.minimum_loaded_before_fallback {
             if let Some(s) = &opts.lexical_fallback_snippet {
@@ -210,6 +218,7 @@ impl MemoryRetriever {
                     let fb = self
                         .store
                         .fallback_candidates(
+                            scope,
                             query.temporal_anchor,
                             Some(s.trim()),
                             opts.fallback_candidate_limit,
@@ -234,7 +243,7 @@ impl MemoryRetriever {
             HashSet::new()
         } else {
             self.store
-                .superseded_targets_among_ids(&mem_ids)
+                .superseded_targets_among_ids(scope, &mem_ids)
                 .await?
                 .into_iter()
                 .collect()
@@ -274,7 +283,7 @@ impl MemoryRetriever {
         let contradiction_ids: Vec<Uuid> = merged.iter().map(|s| s.memory.id).collect();
         let active_contradictions = self
             .store
-            .fetch_active_contradictions_touching_any(&contradiction_ids)
+            .fetch_active_contradictions_touching_any(scope, &contradiction_ids)
             .await?;
 
         let system_one_winners = self
@@ -306,7 +315,7 @@ impl MemoryRetriever {
             });
         }
 
-        self.store.append_retrieval_logs(&logs).await?;
+        self.store.append_retrieval_logs(scope, &logs).await?;
 
         Ok((
             RetrievalOutput {
@@ -386,6 +395,7 @@ impl MemoryRetriever {
 
     async fn resolve_profile_snapshot(
         store: Arc<PostgresMemoryStore>,
+        scope: &AgentScope,
         warm: Option<Arc<dyn WarmPathBlobCache + Send + Sync>>,
         opts: &RetrieveOpts,
     ) -> Result<Option<UserProfileVersion>, PorqueMemoryError> {
@@ -396,7 +406,7 @@ impl MemoryRetriever {
                         return Ok(Some(p));
                     }
                 }
-                let db = store.fetch_latest_profile().await?;
+                let db = store.fetch_latest_profile(scope).await?;
                 if let Some(ref profile) = db {
                     let json = serde_json::to_value(profile).map_err(|e| {
                         PorqueMemoryError::InvalidState(format!("profile serde: {e}"))
@@ -407,12 +417,13 @@ impl MemoryRetriever {
                 }
                 Ok(db)
             }
-            _ => store.fetch_latest_profile().await,
+            _ => store.fetch_latest_profile(scope).await,
         }
     }
 
     async fn resolve_active_goals_cached(
         store: Arc<PostgresMemoryStore>,
+        scope: &AgentScope,
         warm: Option<Arc<dyn WarmPathBlobCache + Send + Sync>>,
         query: &RetrievalQuery,
         opts: &RetrieveOpts,
@@ -429,7 +440,7 @@ impl MemoryRetriever {
                     }
                 }
                 let mut g = store
-                    .fetch_active_goals_by_ids(&query.active_goal_ids)
+                    .fetch_active_goals_by_ids(scope, &query.active_goal_ids)
                     .await?;
                 g = sort_goals_by_query_order(g, &query.active_goal_ids);
                 g.truncate(opts.max_goal_items);
@@ -444,7 +455,7 @@ impl MemoryRetriever {
             }
             _ => {
                 let mut g = store
-                    .fetch_active_goals_by_ids(&query.active_goal_ids)
+                    .fetch_active_goals_by_ids(scope, &query.active_goal_ids)
                     .await?;
                 g = sort_goals_by_query_order(g, &query.active_goal_ids);
                 g.truncate(opts.max_goal_items);
@@ -600,7 +611,7 @@ fn apply_contradiction_resolution(
             (false, false) => {}
         }
     }
-    scored.sort_by(|a, b| a.memory.id.cmp(&b.memory.id));
+    scored.sort_by_key(|a| a.memory.id);
     scored
 }
 
@@ -1228,10 +1239,7 @@ fn filter_and_precursor_logs(
 
         let blob = memory.summary.clone().unwrap_or_default() + " " + &memory.content;
         let lex = lexical_overlap(&question, &blob);
-        let mut semantic = sim
-            .get(&memory.id)
-            .copied()
-            .unwrap_or_else(|| lex * 0.55_f32);
+        let mut semantic = sim.get(&memory.id).copied().unwrap_or(lex * 0.55_f32);
         semantic = semantic.clamp(0.0, 1.0);
 
         let applies = applies_score_with_overrides(memory, query, applies_overrides);
@@ -1634,7 +1642,7 @@ mod tests {
         let qr = stub_retrieval_query();
         let (out_hide, _) = filter_and_precursor_logs(
             &qr,
-            &[contested.clone()],
+            std::slice::from_ref(&contested),
             &HashMap::new(),
             None,
             Uuid::new_v4(),
@@ -1731,7 +1739,7 @@ mod tests {
         let mut logs = vec![];
         let merged = apply_active_contradiction_resolution(
             vec![sm_a.clone(), sm_b],
-            &[c.clone()],
+            std::slice::from_ref(&c),
             Uuid::new_v4(),
             None,
             &mut logs,
@@ -2062,7 +2070,7 @@ mod tests {
                 &system_one,
                 &stub_retrieval_query(),
                 &[sm_a.clone(), sm_b.clone()],
-                &[c.clone()],
+                std::slice::from_ref(&c),
             )
             .await;
             assert!(winners.is_empty());

@@ -21,7 +21,7 @@ fn main() {
         retrieval: &retrieval,
         recent_turns: &[],
         user_input: "Explain how Porque assembles prompts.",
-        explicit_instruction: Some("Keep it under three paragraphs.".into()),
+        explicit_instruction: Some("Keep it under three paragraphs."),
         graph_context_md: Some("### Graph context\n\n- **Project**: Uses Restate\n"),
         restructuring_md: None,
         harness_md: None,

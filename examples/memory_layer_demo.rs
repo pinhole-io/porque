@@ -42,7 +42,7 @@ use porque::storage::{
     LocalWarmBlobCache, MemoryVectorIndex, NoopVectorIndex, PostgresMemoryStore, RedisHotCache,
     RedisWarmBlobCache,
 };
-use porque::PorqueMemoryError;
+use porque::{AgentScope, PorqueMemoryError};
 
 /// Shared by rows so `RetrieveOpts::lexical_fallback_snippet` can pull a wide candidate set.
 const LEX_SNIPPET: &str = "example_layer_demo_fb";
@@ -61,6 +61,8 @@ async fn demo() -> Result<(), PorqueMemoryError> {
             "DATABASE_URL must be set (see examples/memory_layer_demo.rs header)".into(),
         )
     })?;
+
+    let scope = AgentScope::Owner;
 
     println!("=== [1] Postgres: connect + migrate ===");
     let pool = PgPoolOptions::new()
@@ -92,26 +94,32 @@ async fn demo() -> Result<(), PorqueMemoryError> {
     // --- Profiles: insert versions + fetch_latest_profile ---
     println!("=== [4] Profiles: insert_profile_version x2 + fetch_latest_profile ===");
     let profile_v7 = store
-        .insert_profile_version(InsertProfileVersion {
-            id: None,
-            version: 7,
-            profile_data: json!({ "gen": 7 }),
-            derived_from: vec![],
-            supersedes_id: None,
-        })
+        .insert_profile_version(
+            &scope,
+            InsertProfileVersion {
+                id: None,
+                version: 7,
+                profile_data: json!({ "gen": 7 }),
+                derived_from: vec![],
+                supersedes_id: None,
+            },
+        )
         .await?;
 
     let profile_v8 = store
-        .insert_profile_version(InsertProfileVersion {
-            id: None,
-            version: 8,
-            profile_data: json!({ "gen": 8 }),
-            derived_from: vec![],
-            supersedes_id: Some(profile_v7),
-        })
+        .insert_profile_version(
+            &scope,
+            InsertProfileVersion {
+                id: None,
+                version: 8,
+                profile_data: json!({ "gen": 8 }),
+                derived_from: vec![],
+                supersedes_id: Some(profile_v7),
+            },
+        )
         .await?;
 
-    let latest_profile = store.fetch_latest_profile().await?.unwrap();
+    let latest_profile = store.fetch_latest_profile(&scope).await?.unwrap();
     println!(
         "fetch_latest_profile -> version={} id_matches_v8={}",
         latest_profile.version,
@@ -121,29 +129,35 @@ async fn demo() -> Result<(), PorqueMemoryError> {
     // --- Goals: active + non-active + fetch_active_goals_by_ids ---
     println!("=== [5] Goals: upsert_goal + fetch_active_goals_by_ids ===");
     let goal_active = store
-        .upsert_goal(UpsertGoal {
-            id: Some(Uuid::new_v4()),
-            statement: "Active goal".into(),
-            goal_type: "task".into(),
-            status: "active".into(),
-            confidence: 0.9,
-            derived_from: vec![],
-        })
+        .upsert_goal(
+            &scope,
+            UpsertGoal {
+                id: Some(Uuid::new_v4()),
+                statement: "Active goal".into(),
+                goal_type: "task".into(),
+                status: "active".into(),
+                confidence: 0.9,
+                derived_from: vec![],
+            },
+        )
         .await?;
 
     let goal_archived = store
-        .upsert_goal(UpsertGoal {
-            id: Some(Uuid::new_v4()),
-            statement: "Archived goal".into(),
-            goal_type: "task".into(),
-            status: "archived".into(),
-            confidence: 0.5,
-            derived_from: vec![],
-        })
+        .upsert_goal(
+            &scope,
+            UpsertGoal {
+                id: Some(Uuid::new_v4()),
+                statement: "Archived goal".into(),
+                goal_type: "task".into(),
+                status: "archived".into(),
+                confidence: 0.5,
+                derived_from: vec![],
+            },
+        )
         .await?;
 
     let active_only = store
-        .fetch_active_goals_by_ids(&[goal_active, goal_archived])
+        .fetch_active_goals_by_ids(&scope, &[goal_active, goal_archived])
         .await?;
     println!(
         "fetch_active_goals_by_ids(2 ids) returned {} rows (expect 1)",
@@ -154,175 +168,199 @@ async fn demo() -> Result<(), PorqueMemoryError> {
     println!("=== [6] Memories: upsert_memory (types + supersession + applies_when) ===");
 
     let legacy_fact = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!("Legacy fact {LEX_SNIPPET} (superseded)."),
-            summary: Some("legacy".into()),
-            memory_type: MemoryType::Fact,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.8,
-            importance: 0.5,
-            applies_when: None,
-            projects: vec!["demo_project".into()],
-            domain: Some("infra".into()),
-            supersedes_id: None,
-            source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+        .upsert_memory(
+            &scope,
+            UpsertMemory {
+                id: None,
+                content: format!("Legacy fact {LEX_SNIPPET} (superseded)."),
+                summary: Some("legacy".into()),
+                memory_type: MemoryType::Fact,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.8,
+                importance: 0.5,
+                applies_when: None,
+                projects: vec!["demo_project".into()],
+                domain: Some("infra".into()),
+                supersedes_id: None,
+                source_turn_id: None,
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     let current_fact = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!("Current replacement for legacy. {LEX_SNIPPET}"),
-            summary: None,
-            memory_type: MemoryType::Fact,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.92,
-            importance: 0.76,
-            applies_when: None,
-            projects: vec!["demo_project".into()],
-            domain: Some("infra".into()),
-            supersedes_id: Some(legacy_fact),
-            source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+        .upsert_memory(
+            &scope,
+            UpsertMemory {
+                id: None,
+                content: format!("Current replacement for legacy. {LEX_SNIPPET}"),
+                summary: None,
+                memory_type: MemoryType::Fact,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.92,
+                importance: 0.76,
+                applies_when: None,
+                projects: vec!["demo_project".into()],
+                domain: Some("infra".into()),
+                supersedes_id: Some(legacy_fact),
+                source_turn_id: None,
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     let fact_a = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!("Fact A {LEX_SNIPPET} porque Postgres."),
-            summary: Some("A".into()),
-            memory_type: MemoryType::Fact,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.95,
-            importance: 0.82,
-            applies_when: None,
-            projects: vec!["demo_project".into()],
-            domain: Some("infra".into()),
-            supersedes_id: None,
-            source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+        .upsert_memory(
+            &scope,
+            UpsertMemory {
+                id: None,
+                content: format!("Fact A {LEX_SNIPPET} porque Postgres."),
+                summary: Some("A".into()),
+                memory_type: MemoryType::Fact,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.95,
+                importance: 0.82,
+                applies_when: None,
+                projects: vec!["demo_project".into()],
+                domain: Some("infra".into()),
+                supersedes_id: None,
+                source_turn_id: None,
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     let fact_a = store
-        .upsert_memory(UpsertMemory {
-            id: Some(fact_a),
-            content: format!("Fact A (updated upsert). {LEX_SNIPPET} porque Postgres."),
-            summary: Some("A-updated-by-demo".into()),
-            memory_type: MemoryType::Fact,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.96,
-            importance: 0.83,
-            applies_when: None,
-            projects: vec!["demo_project".into()],
-            domain: Some("infra".into()),
-            supersedes_id: None,
-            source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+        .upsert_memory(
+            &scope,
+            UpsertMemory {
+                id: Some(fact_a),
+                content: format!("Fact A (updated upsert). {LEX_SNIPPET} porque Postgres."),
+                summary: Some("A-updated-by-demo".into()),
+                memory_type: MemoryType::Fact,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.96,
+                importance: 0.83,
+                applies_when: None,
+                projects: vec!["demo_project".into()],
+                domain: Some("infra".into()),
+                supersedes_id: None,
+                source_turn_id: None,
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     let fact_b = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!("Fact B contradictory partner {LEX_SNIPPET}."),
-            summary: None,
-            memory_type: MemoryType::Fact,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.9,
-            importance: 0.55,
-            applies_when: None,
-            projects: vec![],
-            domain: Some("infra".into()),
-            supersedes_id: None,
-            source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+        .upsert_memory(
+            &scope,
+            UpsertMemory {
+                id: None,
+                content: format!("Fact B contradictory partner {LEX_SNIPPET}."),
+                summary: None,
+                memory_type: MemoryType::Fact,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.9,
+                importance: 0.55,
+                applies_when: None,
+                projects: vec![],
+                domain: Some("infra".into()),
+                supersedes_id: None,
+                source_turn_id: None,
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     let interaction_id = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!("Interaction log: user asked about porque memory {LEX_SNIPPET}."),
-            summary: None,
-            memory_type: MemoryType::Interaction,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.88,
-            importance: 0.6,
-            applies_when: None,
-            projects: vec!["demo_project".into()],
-            domain: Some("infra".into()),
-            supersedes_id: None,
-            source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+        .upsert_memory(
+            &scope,
+            UpsertMemory {
+                id: None,
+                content: format!("Interaction log: user asked about porque memory {LEX_SNIPPET}."),
+                summary: None,
+                memory_type: MemoryType::Interaction,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.88,
+                importance: 0.6,
+                applies_when: None,
+                projects: vec!["demo_project".into()],
+                domain: Some("infra".into()),
+                supersedes_id: None,
+                source_turn_id: None,
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     let pattern_id = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!("Pattern: prefer concise answers in infra work {LEX_SNIPPET}."),
-            summary: None,
-            memory_type: MemoryType::Pattern,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.87,
-            importance: 0.66,
-            applies_when: Some(json!({
-                "topic_keywords": ["pattern_unique_kw"],
-                "modes": [],
-                "domains": ["infra"],
-            })),
-            projects: vec![],
-            domain: Some("style".into()),
-            supersedes_id: None,
-            source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+        .upsert_memory(
+            &scope,
+            UpsertMemory {
+                id: None,
+                content: format!("Pattern: prefer concise answers in infra work {LEX_SNIPPET}."),
+                summary: None,
+                memory_type: MemoryType::Pattern,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.87,
+                importance: 0.66,
+                applies_when: Some(json!({
+                    "topic_keywords": ["pattern_unique_kw"],
+                    "modes": [],
+                    "domains": ["infra"],
+                })),
+                projects: vec![],
+                domain: Some("style".into()),
+                supersedes_id: None,
+                source_turn_id: None,
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     let artifact_id = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!("Artifact / reference doc body {LEX_SNIPPET}."),
-            summary: Some("artifact".into()),
-            memory_type: MemoryType::Artifact,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.99,
-            importance: 0.4,
-            applies_when: None,
-            projects: vec![],
-            domain: Some("infra".into()),
-            supersedes_id: None,
-            source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+        .upsert_memory(
+            &scope,
+            UpsertMemory {
+                id: None,
+                content: format!("Artifact / reference doc body {LEX_SNIPPET}."),
+                summary: Some("artifact".into()),
+                memory_type: MemoryType::Artifact,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.99,
+                importance: 0.4,
+                applies_when: None,
+                projects: vec![],
+                domain: Some("infra".into()),
+                supersedes_id: None,
+                source_turn_id: None,
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     println!(
@@ -332,31 +370,40 @@ async fn demo() -> Result<(), PorqueMemoryError> {
     // --- Edges ---
     println!("=== [7] Graph: upsert_memory_edge + fetch_memory_edges_touching ===");
     store
-        .upsert_memory_edge(UpsertMemoryEdge {
-            from_id: fact_a,
-            to_id: fact_b,
-            edge_type: MemoryEdgeType::Contradicts,
-            weight: 1.0,
-        })
+        .upsert_memory_edge(
+            &scope,
+            UpsertMemoryEdge {
+                from_id: fact_a,
+                to_id: fact_b,
+                edge_type: MemoryEdgeType::Contradicts,
+                weight: 1.0,
+            },
+        )
         .await?;
     store
-        .upsert_memory_edge(UpsertMemoryEdge {
-            from_id: pattern_id,
-            to_id: fact_a,
-            edge_type: MemoryEdgeType::RelatesTo,
-            weight: 1.0,
-        })
+        .upsert_memory_edge(
+            &scope,
+            UpsertMemoryEdge {
+                from_id: pattern_id,
+                to_id: fact_a,
+                edge_type: MemoryEdgeType::RelatesTo,
+                weight: 1.0,
+            },
+        )
         .await?;
     store
-        .upsert_memory_edge(UpsertMemoryEdge {
-            from_id: pattern_id,
-            to_id: fact_a,
-            edge_type: MemoryEdgeType::Supports,
-            weight: 0.95,
-        })
+        .upsert_memory_edge(
+            &scope,
+            UpsertMemoryEdge {
+                from_id: pattern_id,
+                to_id: fact_a,
+                edge_type: MemoryEdgeType::Supports,
+                weight: 0.95,
+            },
+        )
         .await?;
 
-    let touching_a = store.fetch_memory_edges_touching(fact_a).await?;
+    let touching_a = store.fetch_memory_edges_touching(&scope, fact_a).await?;
     println!(
         "fetch_memory_edges_touching(fact_a): {} edges",
         touching_a.len()
@@ -365,22 +412,27 @@ async fn demo() -> Result<(), PorqueMemoryError> {
     // --- Contradictions (explicit row + retrieval pairwise filter uses active contradictions API) ---
     println!("=== [8] Contradictions: insert + fetch_* ===");
     let contra_id = store
-        .insert_contradiction(UpsertContradictionEntry {
-            memory_a_id: fact_a,
-            memory_b_id: fact_b,
-            domain: "infra".into(),
-            state: "active".into(),
-        })
+        .insert_contradiction(
+            &scope,
+            UpsertContradictionEntry {
+                memory_a_id: fact_a,
+                memory_b_id: fact_b,
+                domain: "infra".into(),
+                state: "active".into(),
+            },
+        )
         .await?;
 
-    let open_for_a = store.fetch_contradictions_for_memory(fact_a, false).await?;
+    let open_for_a = store
+        .fetch_contradictions_for_memory(&scope, fact_a, false)
+        .await?;
     println!(
         "fetch_contradictions_for_memory(active only) involving A: {}",
         open_for_a.len()
     );
 
     let batch_touch = store
-        .fetch_active_contradictions_touching_any(&[fact_a, fact_b, artifact_id])
+        .fetch_active_contradictions_touching_any(&scope, &[fact_a, fact_b, artifact_id])
         .await?;
     println!(
         "fetch_active_contradictions_touching_any batch: {}",
@@ -390,13 +442,16 @@ async fn demo() -> Result<(), PorqueMemoryError> {
     // --- Manual retrieval_log append ---
     println!("=== [9] append_retrieval_logs (direct) ===");
     store
-        .append_retrieval_logs(&[RetrievalLogEntry {
-            retrieval_query_id: Uuid::new_v4(),
-            session_id: Some(Uuid::new_v4()),
-            memory_id: None,
-            action: "demo_manual_append".into(),
-            scores_json: json!({ "note": "memory_layer_demo" }),
-        }])
+        .append_retrieval_logs(
+            &scope,
+            &[RetrievalLogEntry {
+                retrieval_query_id: Uuid::new_v4(),
+                session_id: Some(Uuid::new_v4()),
+                memory_id: None,
+                action: "demo_manual_append".into(),
+                scores_json: json!({ "note": "memory_layer_demo" }),
+            }],
+        )
         .await?;
 
     // --- Vector-backed row early (before retrieve) so Qdrant similarity can fire ---
@@ -405,24 +460,27 @@ async fn demo() -> Result<(), PorqueMemoryError> {
 
     println!("=== [10] Index outbox: upsert_memory enqueue_index + peek_index_outbox + drain ===");
     let indexed_id = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!("Semantically indexed row {LEX_SNIPPET}."),
-            summary: Some("vector row".into()),
-            memory_type: MemoryType::Fact,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.9,
-            importance: 0.7,
-            applies_when: None,
-            projects: vec![],
-            domain: Some("infra".into()),
-            supersedes_id: None,
-            source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({ "embedding": embed_f64 }),
-            enqueue_index: true,
-        })
+        .upsert_memory(
+            &scope,
+            UpsertMemory {
+                id: None,
+                content: format!("Semantically indexed row {LEX_SNIPPET}."),
+                summary: Some("vector row".into()),
+                memory_type: MemoryType::Fact,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.9,
+                importance: 0.7,
+                applies_when: None,
+                projects: vec![],
+                domain: Some("infra".into()),
+                supersedes_id: None,
+                source_turn_id: None,
+                state: "stable".into(),
+                qdrant_payload: json!({ "embedding": embed_f64 }),
+                enqueue_index: true,
+            },
+        )
         .await?;
 
     let pending = store.peek_index_outbox(64).await?;
@@ -433,7 +491,7 @@ async fn demo() -> Result<(), PorqueMemoryError> {
 
     if vector.is_real_index() {
         let hits = vector
-            .search_similar(&embed_f32, std::cmp::min(8, dims.max(1)))
+            .search_similar(&scope, &embed_f32, std::cmp::min(8, dims.max(1)))
             .await?;
         println!(
             "MemoryVectorIndex::search_similar (same embedding sketch): {:?}",
@@ -444,12 +502,15 @@ async fn demo() -> Result<(), PorqueMemoryError> {
     // --- Direct reads ---
     println!("=== [11] Reads: fetch_memories + superseded_targets + fallback_candidates ===");
     let loaded = store
-        .fetch_memories(&[legacy_fact, current_fact, fact_a, pattern_id, artifact_id])
+        .fetch_memories(
+            &scope,
+            &[legacy_fact, current_fact, fact_a, pattern_id, artifact_id],
+        )
         .await?;
     println!("fetch_memories (5 ids) -> {}", loaded.len());
 
     let superseded_set = store
-        .superseded_targets_among_ids(&[legacy_fact, current_fact, fact_a])
+        .superseded_targets_among_ids(&scope, &[legacy_fact, current_fact, fact_a])
         .await?;
     println!(
         "superseded_targets_among_ids includes legacy_fact? {}",
@@ -457,7 +518,7 @@ async fn demo() -> Result<(), PorqueMemoryError> {
     );
 
     let fb = store
-        .fallback_candidates(Utc::now(), Some(LEX_SNIPPET), 32_i64)
+        .fallback_candidates(&scope, Utc::now(), Some(LEX_SNIPPET), 32_i64)
         .await?;
     println!("fallback_candidates({LEX_SNIPPET}) -> {} rows", fb.len());
 
@@ -468,13 +529,15 @@ async fn demo() -> Result<(), PorqueMemoryError> {
 
     // --- Retriever ---
     println!("=== [12] MemoryRetriever (warm paths + redis hints optional) ===");
-    let mut retrieve_opts = RetrieveOpts::default();
-    retrieve_opts.redis_hints_degraded_ok = true;
-    retrieve_opts.lexical_fallback_snippet = Some(LEX_SNIPPET.into());
-    retrieve_opts.profile_cache_key = Some("demo/profile".into());
-    retrieve_opts.goals_cache_key = Some("demo/goals".into());
-    retrieve_opts.warm_cache_ttl_secs = 120;
-    retrieve_opts.minimum_loaded_before_fallback = 2;
+    let mut retrieve_opts = RetrieveOpts {
+        redis_hints_degraded_ok: true,
+        lexical_fallback_snippet: Some(LEX_SNIPPET.into()),
+        profile_cache_key: Some("demo/profile".into()),
+        goals_cache_key: Some("demo/goals".into()),
+        warm_cache_ttl_secs: 120,
+        minimum_loaded_before_fallback: 2,
+        ..Default::default()
+    };
 
     if redis_url.is_some() {
         hints
@@ -506,12 +569,24 @@ async fn demo() -> Result<(), PorqueMemoryError> {
 
     println!("first retrieve ...");
     let (_warmup, _) = retriever
-        .retrieve(&q, Uuid::new_v4(), Some(session), retrieve_opts.clone())
+        .retrieve(
+            &scope,
+            &q,
+            Uuid::new_v4(),
+            Some(session),
+            retrieve_opts.clone(),
+        )
         .await?;
 
     println!("second retrieve ...");
     let (out, logs) = retriever
-        .retrieve(&q, Uuid::new_v4(), Some(session), retrieve_opts.clone())
+        .retrieve(
+            &scope,
+            &q,
+            Uuid::new_v4(),
+            Some(session),
+            retrieve_opts.clone(),
+        )
         .await?;
 
     println!(
@@ -541,6 +616,7 @@ async fn demo() -> Result<(), PorqueMemoryError> {
     println!("=== [13] reinforce_pathway outcomes ===");
     reinforce_pathway(
         store.as_ref(),
+        &scope,
         artifact_id,
         PathwayOutcome::Ignored,
         None,
@@ -552,6 +628,7 @@ async fn demo() -> Result<(), PorqueMemoryError> {
     let miss_corr = Uuid::new_v4();
     reinforce_pathway(
         store.as_ref(),
+        &scope,
         interaction_id,
         PathwayOutcome::MissedButNeeded,
         None,
@@ -562,6 +639,7 @@ async fn demo() -> Result<(), PorqueMemoryError> {
 
     reinforce_pathway(
         store.as_ref(),
+        &scope,
         current_fact,
         PathwayOutcome::Retrieved,
         None,
@@ -571,28 +649,32 @@ async fn demo() -> Result<(), PorqueMemoryError> {
     .await?;
 
     let fix_target = store
-        .upsert_memory(UpsertMemory {
-            id: None,
-            content: format!("Row eligible for correction path {LEX_SNIPPET}."),
-            summary: None,
-            memory_type: MemoryType::Fact,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 0.93,
-            importance: 0.72,
-            applies_when: None,
-            projects: vec![],
-            domain: Some("infra".into()),
-            supersedes_id: None,
-            source_turn_id: None,
-            state: "stable".into(),
-            qdrant_payload: json!({}),
-            enqueue_index: false,
-        })
+        .upsert_memory(
+            &scope,
+            UpsertMemory {
+                id: None,
+                content: format!("Row eligible for correction path {LEX_SNIPPET}."),
+                summary: None,
+                memory_type: MemoryType::Fact,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 0.93,
+                importance: 0.72,
+                applies_when: None,
+                projects: vec![],
+                domain: Some("infra".into()),
+                supersedes_id: None,
+                source_turn_id: None,
+                state: "stable".into(),
+                qdrant_payload: json!({}),
+                enqueue_index: false,
+            },
+        )
         .await?;
 
     reinforce_pathway(
         store.as_ref(),
+        &scope,
         fix_target,
         PathwayOutcome::RetrievedCorrected,
         Some(InsertSuccessorHint {
@@ -604,7 +686,7 @@ async fn demo() -> Result<(), PorqueMemoryError> {
     )
     .await?;
 
-    let fix_row = store.fetch_memories(&[fix_target]).await?;
+    let fix_row = store.fetch_memories(&scope, &[fix_target]).await?;
     println!(
         "after RetrievedCorrected, memory state={:?}",
         fix_row
@@ -617,7 +699,7 @@ async fn demo() -> Result<(), PorqueMemoryError> {
     let mut opts_unstable = retrieve_opts.clone();
     opts_unstable.include_non_stable_memories = true;
     let (out_open, _) = retriever
-        .retrieve(&q, Uuid::new_v4(), Some(session), opts_unstable)
+        .retrieve(&scope, &q, Uuid::new_v4(), Some(session), opts_unstable)
         .await?;
     println!(
         "include_non_stable items={} degraded={:?}",
@@ -627,9 +709,9 @@ async fn demo() -> Result<(), PorqueMemoryError> {
 
     println!("=== [15] delete_memory_edge (Supports pattern->fact_a) ===");
     store
-        .delete_memory_edge(pattern_id, fact_a, MemoryEdgeType::Supports)
+        .delete_memory_edge(&scope, pattern_id, fact_a, MemoryEdgeType::Supports)
         .await?;
-    let edges_after = store.fetch_memory_edges_touching(fact_a).await?;
+    let edges_after = store.fetch_memory_edges_touching(&scope, fact_a).await?;
     println!(
         "fetch_memory_edges_touching(fact_a) after delete: {}",
         edges_after.len()
@@ -638,6 +720,7 @@ async fn demo() -> Result<(), PorqueMemoryError> {
     println!("=== [16] resolve_contradiction_record ===");
     store
         .resolve_contradiction_record(
+            &scope,
             contra_id,
             ContradictionResolve {
                 resolution: Some("demo resolved".into()),

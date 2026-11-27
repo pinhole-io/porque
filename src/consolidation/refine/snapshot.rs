@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
+use crate::scope::AgentScope;
 use crate::PorqueMemoryError;
 
 use super::delta::HarnessDelta;
@@ -28,8 +29,10 @@ pub struct SnapshotBundle {
     pub lesson_ids_by_slug: Vec<(String, Uuid)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn insert_snapshot(
     pool: &PgPool,
+    scope: &AgentScope,
     session_id: Uuid,
     proposal_id: Option<Uuid>,
     memory_ids: &[Uuid],
@@ -56,10 +59,14 @@ pub async fn insert_snapshot(
     .bind(&bundle_json)
     .execute(pool)
     .await?;
-    get_snapshot(pool, id).await
+    get_snapshot(pool, scope, id).await
 }
 
-pub async fn get_snapshot(pool: &PgPool, id: Uuid) -> Result<RefineSnapshot, PorqueMemoryError> {
+pub async fn get_snapshot(
+    pool: &PgPool,
+    scope: &AgentScope,
+    id: Uuid,
+) -> Result<RefineSnapshot, PorqueMemoryError> {
     #[derive(FromRow)]
     struct Row {
         id: Uuid,
@@ -72,12 +79,16 @@ pub async fn get_snapshot(pool: &PgPool, id: Uuid) -> Result<RefineSnapshot, Por
         bundle: serde_json::Value,
         created_at: DateTime<Utc>,
     }
+    let agent_key = scope.as_db_key();
     let row: Row = sqlx::query_as(
-        "SELECT id, session_id, proposal_id, memory_ids, artifact_ids,
-                profile_version_before, profile_version_after, bundle, created_at
-         FROM harness_refine_snapshots WHERE id = $1",
+        "SELECT snap.id, snap.session_id, snap.proposal_id, snap.memory_ids, snap.artifact_ids,
+                snap.profile_version_before, snap.profile_version_after, snap.bundle, snap.created_at
+         FROM harness_refine_snapshots snap
+         JOIN sessions s ON s.id = snap.session_id
+         WHERE snap.id = $1 AND s.agent_id = $2",
     )
     .bind(id)
+    .bind(agent_key.as_ref())
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| PorqueMemoryError::NotFound(format!("refine snapshot {id}")))?;
@@ -97,52 +108,68 @@ pub async fn get_snapshot(pool: &PgPool, id: Uuid) -> Result<RefineSnapshot, Por
 
 pub async fn latest_snapshot(
     pool: &PgPool,
+    scope: &AgentScope,
     session_id: Uuid,
 ) -> Result<Option<RefineSnapshot>, PorqueMemoryError> {
     #[derive(FromRow)]
     struct Row {
         id: Uuid,
     }
+    let agent_key = scope.as_db_key();
     let row: Option<Row> = sqlx::query_as(
-        "SELECT id FROM harness_refine_snapshots
-         WHERE session_id = $1 ORDER BY created_at DESC LIMIT 1",
+        "SELECT snap.id FROM harness_refine_snapshots snap
+         JOIN sessions s ON s.id = snap.session_id
+         WHERE snap.session_id = $1 AND s.agent_id = $2
+         ORDER BY snap.created_at DESC LIMIT 1",
     )
     .bind(session_id)
+    .bind(agent_key.as_ref())
     .fetch_optional(pool)
     .await?;
     match row {
-        Some(r) => Ok(Some(get_snapshot(pool, r.id).await?)),
+        Some(r) => Ok(Some(get_snapshot(pool, scope, r.id).await?)),
         None => Ok(None),
     }
 }
 
-/// Soft-undo: mark refine-created memories as superseded/invalid and drop artifacts.
+/// Soft-undo: mark refine-created memories as superseded/invalid and drop artifacts within `scope`.
 pub async fn undo_latest(
     pool: &PgPool,
+    scope: &AgentScope,
     session_id: Uuid,
 ) -> Result<Option<RefineSnapshot>, PorqueMemoryError> {
-    let Some(snap) = latest_snapshot(pool, session_id).await? else {
+    let Some(snap) = latest_snapshot(pool, scope, session_id).await? else {
         return Ok(None);
     };
+    let agent_key = scope.as_db_key();
 
     for mid in &snap.memory_ids {
         sqlx::query(
             "UPDATE memories
              SET state = 'contested', valid_until = NOW(), updated_at = NOW()
-             WHERE id = $1",
+             WHERE id = $1 AND agent_id = $2",
         )
         .bind(mid)
+        .bind(agent_key.as_ref())
         .execute(pool)
         .await?;
     }
 
     for aid in &snap.artifact_ids {
-        sqlx::query("DELETE FROM artifact_contents WHERE artifact_id = $1")
+        sqlx::query(
+            "DELETE FROM artifact_contents
+             USING artifacts
+             WHERE artifact_contents.artifact_id = $1
+               AND artifacts.id = artifact_contents.artifact_id
+               AND artifacts.agent_id = $2",
+        )
+        .bind(aid)
+        .bind(agent_key.as_ref())
+        .execute(pool)
+        .await?;
+        sqlx::query("DELETE FROM artifacts WHERE id = $1 AND agent_id = $2")
             .bind(aid)
-            .execute(pool)
-            .await?;
-        sqlx::query("DELETE FROM artifacts WHERE id = $1")
-            .bind(aid)
+            .bind(agent_key.as_ref())
             .execute(pool)
             .await?;
     }

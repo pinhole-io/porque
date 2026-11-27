@@ -9,17 +9,27 @@ use crate::memory::{
     ContradictionRecord, GoalRecord, MemoryEdge, MemoryEdgeType, MemoryRecord, MemoryType,
     PathwayOutcome, RetrievalLogEntry, UserProfileVersion,
 };
+use crate::scope::AgentScope;
 use crate::PorqueMemoryError;
 
 #[async_trait]
 pub trait PorqueMemoryStore: Send + Sync {
-    async fn upsert_memory(&self, mem: UpsertMemory) -> Result<Uuid, PorqueMemoryError>;
+    async fn upsert_memory(
+        &self,
+        scope: &AgentScope,
+        mem: UpsertMemory,
+    ) -> Result<Uuid, PorqueMemoryError>;
 
-    async fn fetch_memories(&self, ids: &[Uuid]) -> Result<Vec<MemoryRecord>, PorqueMemoryError>;
+    async fn fetch_memories(
+        &self,
+        scope: &AgentScope,
+        ids: &[Uuid],
+    ) -> Result<Vec<MemoryRecord>, PorqueMemoryError>;
 
     /// Fallback when vector search is unavailable or returns nothing useful.
     async fn fallback_candidates(
         &self,
+        scope: &AgentScope,
         anchor: DateTime<Utc>,
         lexical: Option<&str>,
         limit: i64,
@@ -27,11 +37,13 @@ pub trait PorqueMemoryStore: Send + Sync {
 
     async fn append_retrieval_logs(
         &self,
+        scope: &AgentScope,
         rows: &[RetrievalLogEntry],
     ) -> Result<(), PorqueMemoryError>;
 
     async fn apply_reinforcement(
         &self,
+        scope: &AgentScope,
         memory_id: Uuid,
         outcome: PathwayOutcome,
         correction_hint: Option<InsertSuccessorHint>,
@@ -50,37 +62,53 @@ pub trait PorqueMemoryStore: Send + Sync {
     ) -> Result<(), PorqueMemoryError>;
 
     /// Latest consolidated profile snapshot (deterministic: highest `version`, then newest `created_at`).
-    async fn fetch_latest_profile(&self) -> Result<Option<UserProfileVersion>, PorqueMemoryError>;
+    async fn fetch_latest_profile(
+        &self,
+        scope: &AgentScope,
+    ) -> Result<Option<UserProfileVersion>, PorqueMemoryError>;
 
     async fn insert_profile_version(
         &self,
+        scope: &AgentScope,
         row: InsertProfileVersion,
     ) -> Result<Uuid, PorqueMemoryError>;
 
-    async fn upsert_goal(&self, row: UpsertGoal) -> Result<Uuid, PorqueMemoryError>;
+    async fn upsert_goal(
+        &self,
+        scope: &AgentScope,
+        row: UpsertGoal,
+    ) -> Result<Uuid, PorqueMemoryError>;
 
     /// Rows with `status = active` intersecting `ids`; reorder with [`sort_goals_by_query_order`](crate::memory::sort_goals_by_query_order).
     async fn fetch_active_goals_by_ids(
         &self,
+        scope: &AgentScope,
         ids: &[Uuid],
     ) -> Result<Vec<GoalRecord>, PorqueMemoryError>;
 
     /// Most recently updated **`active`** goals (no id filter); used when no session-pinned subset exists.
     async fn fetch_latest_active_goals(
         &self,
+        scope: &AgentScope,
         limit: i64,
     ) -> Result<Vec<GoalRecord>, PorqueMemoryError>;
 
-    /// Memory ids inside `ids` such that another row has `supersedes_id = that id`.
+    /// Memory ids inside `ids` such that another row in the same scope has `supersedes_id = that id`.
     async fn superseded_targets_among_ids(
         &self,
+        scope: &AgentScope,
         ids: &[Uuid],
     ) -> Result<Vec<Uuid>, PorqueMemoryError>;
 
-    async fn upsert_memory_edge(&self, row: UpsertMemoryEdge) -> Result<(), PorqueMemoryError>;
+    async fn upsert_memory_edge(
+        &self,
+        scope: &AgentScope,
+        row: UpsertMemoryEdge,
+    ) -> Result<(), PorqueMemoryError>;
 
     async fn delete_memory_edge(
         &self,
+        scope: &AgentScope,
         from_id: Uuid,
         to_id: Uuid,
         edge_type: MemoryEdgeType,
@@ -88,28 +116,33 @@ pub trait PorqueMemoryStore: Send + Sync {
 
     async fn fetch_memory_edges_touching(
         &self,
+        scope: &AgentScope,
         memory_id: Uuid,
     ) -> Result<Vec<MemoryEdge>, PorqueMemoryError>;
 
     async fn insert_contradiction(
         &self,
+        scope: &AgentScope,
         row: UpsertContradictionEntry,
     ) -> Result<Uuid, PorqueMemoryError>;
 
     async fn fetch_contradictions_for_memory(
         &self,
+        scope: &AgentScope,
         memory_id: Uuid,
         include_resolved: bool,
     ) -> Result<Vec<ContradictionRecord>, PorqueMemoryError>;
 
-    /// Open contradictions overlapping `ids`: each row touches at least one id in the batch (`state != resolved`).
+    /// Open contradictions overlapping `ids` within `scope`: each row touches at least one id in the batch (`state != resolved`).
     async fn fetch_active_contradictions_touching_any(
         &self,
+        scope: &AgentScope,
         ids: &[Uuid],
     ) -> Result<Vec<ContradictionRecord>, PorqueMemoryError>;
 
     async fn resolve_contradiction_record(
         &self,
+        scope: &AgentScope,
         id: Uuid,
         hint: ContradictionResolve,
     ) -> Result<(), PorqueMemoryError>;
@@ -188,6 +221,7 @@ pub struct IndexOutboxItem {
 pub trait MemoryVectorIndex: Send + Sync {
     async fn search_similar(
         &self,
+        scope: &AgentScope,
         vector: &[f32],
         limit: usize,
     ) -> Result<Vec<Uuid>, PorqueMemoryError>;

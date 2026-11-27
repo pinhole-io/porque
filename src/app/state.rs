@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use sqlx::postgres::PgPoolOptions;
+use tokio::task::JoinHandle;
 
 use crate::artifacts::ArtifactStore;
 use crate::config::PorqueConfig;
@@ -12,7 +13,7 @@ use crate::graphiti::{build_graph_context, GraphContextSource};
 use crate::llm::LlmClient;
 use crate::storage::{
     LocalHotCache, LocalWarmBlobCache, MemoryVectorIndex, NoopVectorIndex, PostgresMemoryStore,
-    PostgresTurnStore, TurnStore,
+    PostgresTurnStore, RedisHotCache, RedisWarmBlobCache, TurnStore,
 };
 use crate::turn::{FeedbackHandler, TurnEngine};
 use crate::PorqueError;
@@ -20,6 +21,14 @@ use crate::PorqueMemoryError;
 
 #[cfg(feature = "qdrant")]
 use crate::storage::QdrantMemoryIndex;
+
+struct SchedulerGuard(JoinHandle<()>);
+
+impl Drop for SchedulerGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -31,6 +40,7 @@ pub struct AppState {
     pub turn_engine: Arc<TurnEngine>,
     pub feedback_handler: Arc<FeedbackHandler>,
     pub graph_context: Arc<dyn GraphContextSource>,
+    scheduler_guard: Option<Arc<SchedulerGuard>>,
 }
 
 impl AppState {
@@ -86,9 +96,14 @@ impl AppState {
             memory_store.clone(),
         ));
 
-        if config.consolidation_enabled {
-            let _ = spawn_scheduler(PostgresMemoryStore::new(pool.clone()), pool.clone());
-        }
+        let scheduler_guard = if config.consolidation_enabled {
+            Some(Arc::new(SchedulerGuard(spawn_scheduler(
+                PostgresMemoryStore::new(pool.clone()),
+                pool.clone(),
+            ))))
+        } else {
+            None
+        };
 
         Ok(Self {
             config,
@@ -99,7 +114,13 @@ impl AppState {
             turn_engine,
             feedback_handler,
             graph_context,
+            scheduler_guard,
         })
+    }
+
+    #[must_use]
+    pub fn has_scheduler(&self) -> bool {
+        self.scheduler_guard.is_some()
     }
 
     pub async fn readiness_check(&self) -> Result<(), PorqueError> {
@@ -169,16 +190,39 @@ async fn build_caches(
     }
 }
 
-use crate::storage::{RedisHotCache, RedisWarmBlobCache};
-
 #[cfg(test)]
 mod tests {
-    use super::should_build_llm;
+    use std::sync::Arc;
+
+    use super::{should_build_llm, SchedulerGuard};
 
     #[test]
     fn external_agent_key_enables_distillation_llm() {
         assert!(should_build_llm(false, true));
         assert!(!should_build_llm(false, false));
         assert!(should_build_llm(true, false));
+    }
+
+    #[tokio::test]
+    async fn scheduler_guard_aborts_on_final_drop() {
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _hold = tx;
+            std::future::pending::<()>().await;
+        });
+        let guard = Arc::new(SchedulerGuard(handle));
+        let clone = Arc::clone(&guard);
+        drop(guard);
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "task stays alive while a clone remains"
+        );
+
+        drop(clone);
+        assert!(rx.await.is_err(), "task aborts when final clone drops");
     }
 }

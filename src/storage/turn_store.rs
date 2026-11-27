@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
+use crate::scope::AgentScope;
 use crate::turn::types::{FeedbackRecord, SessionRecord, TurnRecord};
 use crate::PorqueMemoryError;
 
@@ -12,37 +13,58 @@ use crate::PorqueMemoryError;
 pub trait TurnStore: Send + Sync {
     async fn create_session(
         &self,
+        scope: &AgentScope,
         id: Option<Uuid>,
         metadata: serde_json::Value,
     ) -> Result<SessionRecord, PorqueMemoryError>;
 
-    async fn get_session(&self, id: Uuid) -> Result<SessionRecord, PorqueMemoryError>;
+    async fn get_session(
+        &self,
+        scope: &AgentScope,
+        id: Uuid,
+    ) -> Result<SessionRecord, PorqueMemoryError>;
 
-    async fn next_turn_number(&self, session_id: Uuid) -> Result<i32, PorqueMemoryError>;
+    async fn next_turn_number(
+        &self,
+        scope: &AgentScope,
+        session_id: Uuid,
+    ) -> Result<i32, PorqueMemoryError>;
 
-    async fn insert_turn(&self, turn: InsertTurn) -> Result<TurnRecord, PorqueMemoryError>;
+    async fn insert_turn(
+        &self,
+        scope: &AgentScope,
+        turn: InsertTurn,
+    ) -> Result<TurnRecord, PorqueMemoryError>;
 
     async fn update_turn_response(
         &self,
+        scope: &AgentScope,
         turn_id: Uuid,
         response: &str,
     ) -> Result<(), PorqueMemoryError>;
 
     async fn list_recent_turns(
         &self,
+        scope: &AgentScope,
         session_id: Uuid,
         limit: i64,
     ) -> Result<Vec<TurnRecord>, PorqueMemoryError>;
 
-    async fn get_turn(&self, turn_id: Uuid) -> Result<TurnRecord, PorqueMemoryError>;
+    async fn get_turn(
+        &self,
+        scope: &AgentScope,
+        turn_id: Uuid,
+    ) -> Result<TurnRecord, PorqueMemoryError>;
 
     async fn insert_feedback(
         &self,
+        scope: &AgentScope,
         row: InsertFeedback,
     ) -> Result<FeedbackRecord, PorqueMemoryError>;
 
     async fn list_turns_in_range(
         &self,
+        scope: &AgentScope,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Vec<TurnRecord>, PorqueMemoryError>;
@@ -88,6 +110,7 @@ impl PostgresTurnStore {
 #[derive(FromRow)]
 struct SessionRow {
     id: Uuid,
+    agent_id: String,
     created_at: DateTime<Utc>,
     metadata: serde_json::Value,
 }
@@ -95,6 +118,7 @@ struct SessionRow {
 #[derive(FromRow)]
 struct TurnRow {
     id: Uuid,
+    agent_id: String,
     session_id: Uuid,
     turn_number: i32,
     input: String,
@@ -127,61 +151,101 @@ struct FeedbackRow {
 impl TurnStore for PostgresTurnStore {
     async fn create_session(
         &self,
+        scope: &AgentScope,
         id: Option<Uuid>,
         metadata: serde_json::Value,
     ) -> Result<SessionRecord, PorqueMemoryError> {
         let id = id.unwrap_or_else(Uuid::new_v4);
-        let row: SessionRow = sqlx::query_as(
-            "INSERT INTO sessions (id, metadata) VALUES ($1, $2)
-             RETURNING id, created_at, metadata",
+        let agent_key = scope.as_db_key();
+        let row: Option<SessionRow> = sqlx::query_as(
+            "INSERT INTO sessions (id, agent_id, metadata) VALUES ($1, $2, $3)
+             ON CONFLICT (id) DO NOTHING
+             RETURNING id, agent_id, created_at, metadata",
         )
         .bind(id)
+        .bind(agent_key.as_ref())
         .bind(metadata)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(SessionRecord {
-            id: row.id,
-            created_at: row.created_at,
-            metadata: row.metadata,
-        })
+
+        match row {
+            Some(row) => Ok(SessionRecord {
+                id: row.id,
+                agent_id: row.agent_id,
+                created_at: row.created_at,
+                metadata: row.metadata,
+            }),
+            None => Err(PorqueMemoryError::Conflict(format!(
+                "session {id} already exists"
+            ))),
+        }
     }
 
-    async fn get_session(&self, id: Uuid) -> Result<SessionRecord, PorqueMemoryError> {
+    async fn get_session(
+        &self,
+        scope: &AgentScope,
+        id: Uuid,
+    ) -> Result<SessionRecord, PorqueMemoryError> {
         let row: SessionRow =
-            sqlx::query_as("SELECT id, created_at, metadata FROM sessions WHERE id = $1")
+            sqlx::query_as("SELECT id, agent_id, created_at, metadata FROM sessions WHERE id = $1")
                 .bind(id)
                 .fetch_optional(&self.pool)
                 .await?
                 .ok_or(PorqueMemoryError::SessionNotFound(id))?;
+
+        let expected = scope.as_db_key();
+        if row.agent_id != expected.as_ref() {
+            return Err(PorqueMemoryError::Conflict(format!(
+                "session {id} belongs to agent '{}', not '{}'",
+                row.agent_id, expected
+            )));
+        }
+
         Ok(SessionRecord {
             id: row.id,
+            agent_id: row.agent_id,
             created_at: row.created_at,
             metadata: row.metadata,
         })
     }
 
-    async fn next_turn_number(&self, session_id: Uuid) -> Result<i32, PorqueMemoryError> {
-        let n: Option<i32> =
-            sqlx::query_scalar("SELECT MAX(turn_number) FROM turns WHERE session_id = $1")
-                .bind(session_id)
-                .fetch_one(&self.pool)
-                .await?;
+    async fn next_turn_number(
+        &self,
+        scope: &AgentScope,
+        session_id: Uuid,
+    ) -> Result<i32, PorqueMemoryError> {
+        self.get_session(scope, session_id).await?;
+        let agent_key = scope.as_db_key();
+        let n: Option<i32> = sqlx::query_scalar(
+            "SELECT MAX(turn_number) FROM turns WHERE agent_id = $1 AND session_id = $2",
+        )
+        .bind(agent_key.as_ref())
+        .bind(session_id)
+        .fetch_one(&self.pool)
+        .await?;
         Ok(n.unwrap_or(0) + 1)
     }
 
-    async fn insert_turn(&self, turn: InsertTurn) -> Result<TurnRecord, PorqueMemoryError> {
+    async fn insert_turn(
+        &self,
+        scope: &AgentScope,
+        turn: InsertTurn,
+    ) -> Result<TurnRecord, PorqueMemoryError> {
+        self.get_session(scope, turn.session_id).await?;
         let id = turn.id.unwrap_or_else(Uuid::new_v4);
+        let agent_key = scope.as_db_key();
         let row: TurnRow = sqlx::query_as(
             "INSERT INTO turns (
-                id, session_id, turn_number, input, modality, mode, mode_confidence,
+                id, agent_id, session_id, turn_number, input, modality, mode, mode_confidence,
                 system_prompt_hash, retrieval_query_id, restructuring_state,
                 profile_version, context_snapshot
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-             RETURNING id, session_id, turn_number, input, modality, mode, mode_confidence,
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+             RETURNING id, agent_id, session_id, turn_number, input, modality, mode, mode_confidence,
                        system_prompt_hash, retrieval_query_id, response, restructuring_state,
                        profile_version, context_snapshot, created_at",
         )
         .bind(id)
+        .bind(agent_key.as_ref())
         .bind(turn.session_id)
         .bind(turn.turn_number)
         .bind(turn.input)
@@ -200,11 +264,14 @@ impl TurnStore for PostgresTurnStore {
 
     async fn update_turn_response(
         &self,
+        scope: &AgentScope,
         turn_id: Uuid,
         response: &str,
     ) -> Result<(), PorqueMemoryError> {
-        let n = sqlx::query("UPDATE turns SET response = $2 WHERE id = $1")
+        let agent_key = scope.as_db_key();
+        let n = sqlx::query("UPDATE turns SET response = $3 WHERE id = $1 AND agent_id = $2")
             .bind(turn_id)
+            .bind(agent_key.as_ref())
             .bind(response)
             .execute(&self.pool)
             .await?
@@ -217,16 +284,20 @@ impl TurnStore for PostgresTurnStore {
 
     async fn list_recent_turns(
         &self,
+        scope: &AgentScope,
         session_id: Uuid,
         limit: i64,
     ) -> Result<Vec<TurnRecord>, PorqueMemoryError> {
+        self.get_session(scope, session_id).await?;
+        let agent_key = scope.as_db_key();
         let rows: Vec<TurnRow> = sqlx::query_as(
-            "SELECT id, session_id, turn_number, input, modality, mode, mode_confidence,
+            "SELECT id, agent_id, session_id, turn_number, input, modality, mode, mode_confidence,
                     system_prompt_hash, retrieval_query_id, response, restructuring_state,
                     profile_version, context_snapshot, created_at
-             FROM turns WHERE session_id = $1
-             ORDER BY turn_number DESC LIMIT $2",
+             FROM turns WHERE agent_id = $1 AND session_id = $2
+             ORDER BY turn_number DESC LIMIT $3",
         )
+        .bind(agent_key.as_ref())
         .bind(session_id)
         .bind(limit)
         .fetch_all(&self.pool)
@@ -234,9 +305,13 @@ impl TurnStore for PostgresTurnStore {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    async fn get_turn(&self, turn_id: Uuid) -> Result<TurnRecord, PorqueMemoryError> {
+    async fn get_turn(
+        &self,
+        scope: &AgentScope,
+        turn_id: Uuid,
+    ) -> Result<TurnRecord, PorqueMemoryError> {
         let row: TurnRow = sqlx::query_as(
-            "SELECT id, session_id, turn_number, input, modality, mode, mode_confidence,
+            "SELECT id, agent_id, session_id, turn_number, input, modality, mode, mode_confidence,
                     system_prompt_hash, retrieval_query_id, response, restructuring_state,
                     profile_version, context_snapshot, created_at
              FROM turns WHERE id = $1",
@@ -245,13 +320,23 @@ impl TurnStore for PostgresTurnStore {
         .fetch_optional(&self.pool)
         .await?
         .ok_or(PorqueMemoryError::TurnNotFound(turn_id))?;
+
+        let expected = scope.as_db_key();
+        if row.agent_id != expected.as_ref() {
+            return Err(PorqueMemoryError::Conflict(format!(
+                "turn {turn_id} belongs to agent '{}', not '{}'",
+                row.agent_id, expected
+            )));
+        }
         Ok(row.into())
     }
 
     async fn insert_feedback(
         &self,
+        scope: &AgentScope,
         row: InsertFeedback,
     ) -> Result<FeedbackRecord, PorqueMemoryError> {
+        self.get_turn(scope, row.turn_id).await?;
         let id = row.id.unwrap_or_else(Uuid::new_v4);
         let fb: FeedbackRow = sqlx::query_as(
             "INSERT INTO feedback_signals
@@ -274,16 +359,19 @@ impl TurnStore for PostgresTurnStore {
 
     async fn list_turns_in_range(
         &self,
+        scope: &AgentScope,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Vec<TurnRecord>, PorqueMemoryError> {
+        let agent_key = scope.as_db_key();
         let rows: Vec<TurnRow> = sqlx::query_as(
-            "SELECT id, session_id, turn_number, input, modality, mode, mode_confidence,
+            "SELECT id, agent_id, session_id, turn_number, input, modality, mode, mode_confidence,
                     system_prompt_hash, retrieval_query_id, response, restructuring_state,
                     profile_version, context_snapshot, created_at
-             FROM turns WHERE created_at >= $1 AND created_at < $2
+             FROM turns WHERE agent_id = $1 AND created_at >= $2 AND created_at < $3
              ORDER BY created_at ASC",
         )
+        .bind(agent_key.as_ref())
         .bind(start)
         .bind(end)
         .fetch_all(&self.pool)
@@ -296,6 +384,7 @@ impl From<TurnRow> for TurnRecord {
     fn from(row: TurnRow) -> Self {
         Self {
             id: row.id,
+            agent_id: row.agent_id,
             session_id: row.session_id,
             turn_number: row.turn_number,
             input: row.input,

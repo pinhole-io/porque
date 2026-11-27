@@ -5,14 +5,16 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use qdrant_client::qdrant::point_id::PointIdOptions;
 use qdrant_client::qdrant::{
-    CreateCollectionBuilder, DeletePointsBuilder, Distance, PointStruct, PointsIdsList,
-    ScoredPoint, SearchPointsBuilder, UpsertPointsBuilder, VectorParamsBuilder,
+    Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder, DeletePointsBuilder,
+    Distance, FieldType, Filter, PointStruct, PointsIdsList, ScoredPoint, SearchPointsBuilder,
+    SetPayloadPointsBuilder, UpsertPointsBuilder, VectorParamsBuilder,
 };
 use qdrant_client::Payload;
 use qdrant_client::Qdrant;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::scope::AgentScope;
 use crate::storage::traits::MemoryVectorIndex;
 use crate::PorqueMemoryError;
 
@@ -27,13 +29,24 @@ fn qdrant_create_conflict_message(msg: impl AsRef<str>) -> bool {
         || lower.contains("resource exists")
 }
 
-/// Best-effort match for duplicate collection errors across Qdrant / tonic builds.
+/// Best-effort match for duplicate collection/index errors across Qdrant / tonic builds.
 pub(crate) fn qdrant_create_collection_conflict(err: &qdrant_client::QdrantError) -> bool {
     let display = err.to_string();
     if qdrant_create_conflict_message(&display) {
         return true;
     }
-    qdrant_create_conflict_message(&format!("{err:?}"))
+    qdrant_create_conflict_message(format!("{err:?}"))
+}
+
+pub(crate) fn agent_scope_filter(scope: &AgentScope) -> Filter {
+    Filter::must([Condition::matches(
+        "agent_id",
+        scope.as_db_key().into_owned(),
+    )])
+}
+
+pub(crate) fn backfill_missing_agent_id_filter() -> Filter {
+    Filter::must([Condition::is_empty("agent_id")])
 }
 
 fn scored_point_uuid(sp: &ScoredPoint) -> Option<Uuid> {
@@ -60,7 +73,8 @@ impl QdrantMemoryIndex {
         }
     }
 
-    /// Create the backing collection if missing. Treats "already exists" conflicts as success.
+    /// Create the backing collection if missing, ensure the `"agent_id"` `Keyword` payload index,
+    /// and backfill `"agent_id": "owner"` on points missing `"agent_id"`.
     pub async fn ensure_collection(&self) -> Result<(), PorqueMemoryError> {
         self.ensure_collection_with_distance(Distance::Cosine).await
     }
@@ -76,15 +90,42 @@ impl QdrantMemoryIndex {
         let create = CreateCollectionBuilder::new(self.collection.as_str())
             .vectors_config(VectorParamsBuilder::new(dims_u64, distance));
         match self.client.create_collection(create).await {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                if qdrant_create_collection_conflict(&e) {
-                    Ok(())
-                } else {
-                    Err(qdrant_err(e))
-                }
-            }
+            Ok(_) => {}
+            Err(e) if qdrant_create_collection_conflict(&e) => {}
+            Err(e) => return Err(qdrant_err(e)),
         }
+
+        match self
+            .client
+            .create_field_index(
+                CreateFieldIndexCollectionBuilder::new(
+                    self.collection.as_str(),
+                    "agent_id",
+                    FieldType::Keyword,
+                )
+                .wait(true),
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(e) if qdrant_create_collection_conflict(&e) => {}
+            Err(e) => return Err(qdrant_err(e)),
+        }
+
+        let backfill_payload = Payload::try_from(serde_json::json!({
+            "agent_id": AgentScope::Owner.as_db_key(),
+        }))
+        .map_err(qdrant_err)?;
+        self.client
+            .set_payload(
+                SetPayloadPointsBuilder::new(self.collection.as_str(), backfill_payload)
+                    .points_selector(backfill_missing_agent_id_filter())
+                    .wait(true),
+            )
+            .await
+            .map_err(qdrant_err)?;
+
+        Ok(())
     }
 
     /// gRPC URL (e.g. `http://localhost:6334`).
@@ -111,6 +152,7 @@ impl QdrantMemoryIndex {
 impl MemoryVectorIndex for QdrantMemoryIndex {
     async fn search_similar(
         &self,
+        scope: &AgentScope,
         vector: &[f32],
         limit: usize,
     ) -> Result<Vec<Uuid>, PorqueMemoryError> {
@@ -124,11 +166,10 @@ impl MemoryVectorIndex for QdrantMemoryIndex {
         let lim = limit.max(1) as u64;
         let rsp = self
             .client
-            .search_points(SearchPointsBuilder::new(
-                &self.collection,
-                vector.to_vec(),
-                lim,
-            ))
+            .search_points(
+                SearchPointsBuilder::new(&self.collection, vector.to_vec(), lim)
+                    .filter(agent_scope_filter(scope)),
+            )
             .await
             .map_err(qdrant_err)?;
 
@@ -154,7 +195,7 @@ impl MemoryVectorIndex for QdrantMemoryIndex {
                 self.dims
             )));
         }
-        let pl = Payload::try_from(payload).map_err(|e| qdrant_err(e))?;
+        let pl = Payload::try_from(payload).map_err(qdrant_err)?;
         let point = PointStruct::new(id, vector, pl);
         self.client
             .upsert_points(UpsertPointsBuilder::new(&self.collection, vec![point]).wait(true))
@@ -188,6 +229,11 @@ impl MemoryVectorIndex for QdrantMemoryIndex {
 
 #[cfg(test)]
 mod tests {
+    use qdrant_client::qdrant::condition::ConditionOneOf;
+    use qdrant_client::qdrant::r#match::MatchValue;
+
+    use crate::scope::AgentId;
+
     use super::*;
 
     #[test]
@@ -197,5 +243,44 @@ mod tests {
         ));
         assert!(qdrant_create_conflict_message(r#"RESOURCE EXISTS xyz"#));
         assert!(!qdrant_create_conflict_message(r#"broken connection"#));
+    }
+
+    #[test]
+    fn agent_scope_filter_matches_exact_db_keys() {
+        for (scope, expected) in [
+            (AgentScope::Owner, "owner"),
+            (AgentScope::Chief, "chief"),
+            (AgentScope::Bot(AgentId::new("alpha").unwrap()), "bot:alpha"),
+        ] {
+            let filter = agent_scope_filter(&scope);
+            assert_eq!(filter.must.len(), 1);
+            assert!(filter.should.is_empty());
+            assert!(filter.must_not.is_empty());
+
+            match filter.must[0].condition_one_of.as_ref() {
+                Some(ConditionOneOf::Field(fc)) => {
+                    assert_eq!(fc.key, "agent_id");
+                    let mv = fc
+                        .r#match
+                        .as_ref()
+                        .and_then(|m| m.match_value.as_ref())
+                        .expect("match_value");
+                    assert_eq!(mv, &MatchValue::Keyword(expected.to_string()));
+                }
+                other => panic!("unexpected condition {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn backfill_filter_targets_missing_agent_id() {
+        let filter = backfill_missing_agent_id_filter();
+        assert_eq!(filter.must.len(), 1);
+        match filter.must[0].condition_one_of.as_ref() {
+            Some(ConditionOneOf::IsEmpty(cond)) => {
+                assert_eq!(cond.key, "agent_id");
+            }
+            other => panic!("unexpected condition {other:?}"),
+        }
     }
 }

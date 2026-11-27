@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::scope::AgentScope;
 use crate::storage::traits::MemoryVectorIndex;
 use crate::PorqueMemoryError;
 
@@ -23,6 +24,7 @@ impl NoopVectorIndex {
 impl MemoryVectorIndex for NoopVectorIndex {
     async fn search_similar(
         &self,
+        _scope: &AgentScope,
         vector: &[f32],
         _limit: usize,
     ) -> Result<Vec<Uuid>, PorqueMemoryError> {

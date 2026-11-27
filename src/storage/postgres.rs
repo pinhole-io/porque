@@ -10,6 +10,7 @@ use crate::memory::{
     ContextCondition, ContradictionRecord, GoalRecord, MemoryEdge, MemoryEdgeType, MemoryRecord,
     MemoryState, MemoryType, PathwayOutcome, RetrievalLogEntry, UserProfileVersion,
 };
+use crate::scope::AgentScope;
 use crate::storage::index_payload::finalize_memory_qdrant_payload;
 use crate::storage::traits::{
     ContradictionResolve, IndexOutboxItem, InsertProfileVersion, InsertSuccessorHint,
@@ -20,6 +21,7 @@ use crate::PorqueMemoryError;
 #[derive(Debug, Clone, FromRow)]
 struct MemorySqlRow {
     pub id: Uuid,
+    pub agent_id: String,
     pub content: String,
     pub summary: Option<String>,
     pub memory_type: String,
@@ -135,7 +137,7 @@ struct EdgeSqlRow {
 impl EdgeSqlRow {
     fn into_edge(self) -> Result<MemoryEdge, PorqueMemoryError> {
         let et = MemoryEdgeType::parse(&self.edge_type).ok_or_else(|| {
-            PorqueMemoryError::InvalidState(format!("unknown memory edge_type {}", self.edge_type,))
+            PorqueMemoryError::InvalidState(format!("unknown memory edge_type {}", self.edge_type))
         })?;
         Ok(MemoryEdge {
             from_id: self.from_id,
@@ -188,7 +190,7 @@ pub struct PostgresMemoryStore {
 
 /// Escape `%` / `\` in user-provided lexical text for `ILIKE` patterns (`%needle%`).
 pub(crate) fn fallback_ilike_pattern(lexical: &str) -> String {
-    format!("%{}%", lexical.replace('%', "").replace('\\', ""))
+    format!("%{}%", lexical.replace(['%', '\\'], ""))
 }
 
 impl PostgresMemoryStore {
@@ -200,22 +202,46 @@ impl PostgresMemoryStore {
         &self.pool
     }
 
-    /// Active fact with the same domain and content (for dedupe / supersede).
+    /// Internal outbox-only lookup returning `(id, agent_id, summary, content)` for UUIDs
+    /// already queued in `memory_index_outbox`.
+    pub(crate) async fn memory_sources_unscoped(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, String, Option<String>, String)>, PorqueMemoryError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(Uuid, String, Option<String>, String)> = sqlx::query_as(
+            r#"SELECT id, agent_id, summary, content
+                 FROM memories
+                WHERE id = ANY($1)"#,
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Active fact with the same domain and content in `scope` (for dedupe / supersede).
     pub async fn find_matching_active_fact(
         &self,
+        scope: &AgentScope,
         domain: &str,
         content: &str,
     ) -> Result<Option<Uuid>, PorqueMemoryError> {
+        let agent_key = scope.as_db_key();
         let id: Option<Uuid> = sqlx::query_scalar(
             r#"SELECT id FROM memories
-               WHERE memory_type = 'fact'
-                 AND domain = $1
-                 AND content = $2
+               WHERE agent_id = $1
+                 AND memory_type = 'fact'
+                 AND domain = $2
+                 AND content = $3
                  AND state = 'stable'
                  AND (valid_until IS NULL OR valid_until > NOW())
                ORDER BY updated_at DESC
                LIMIT 1"#,
         )
+        .bind(agent_key.as_ref())
         .bind(domain)
         .bind(content)
         .fetch_optional(&self.pool)
@@ -223,21 +249,25 @@ impl PostgresMemoryStore {
         Ok(id)
     }
 
-    /// Recent active facts in a domain for near-duplicate checks.
+    /// Recent active facts in a domain within `scope` for near-duplicate checks.
     pub async fn recent_active_facts(
         &self,
+        scope: &AgentScope,
         domain: &str,
         limit: i64,
     ) -> Result<Vec<(Uuid, String)>, PorqueMemoryError> {
+        let agent_key = scope.as_db_key();
         let rows: Vec<(Uuid, String)> = sqlx::query_as(
             r#"SELECT id, content FROM memories
-               WHERE memory_type = 'fact'
-                 AND domain = $1
+               WHERE agent_id = $1
+                 AND memory_type = 'fact'
+                 AND domain = $2
                  AND state = 'stable'
                  AND (valid_until IS NULL OR valid_until > NOW())
                ORDER BY updated_at DESC
-               LIMIT $2"#,
+               LIMIT $3"#,
         )
+        .bind(agent_key.as_ref())
         .bind(domain)
         .bind(limit)
         .fetch_all(&self.pool)
@@ -281,22 +311,67 @@ impl PostgresMemoryStore {
                 .await?;
         Ok(row)
     }
+
+    async fn verify_memory_scope(
+        &self,
+        scope: &AgentScope,
+        id: Uuid,
+    ) -> Result<(), PorqueMemoryError> {
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT agent_id FROM memories WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        match existing {
+            Some(agent_id) if agent_id == scope.as_db_key().as_ref() => Ok(()),
+            Some(_) => Err(PorqueMemoryError::Conflict(format!(
+                "memory {id} belongs to a different agent scope"
+            ))),
+            None => Err(PorqueMemoryError::MemoryNotFound(id)),
+        }
+    }
 }
 
 #[async_trait]
 impl PorqueMemoryStore for PostgresMemoryStore {
-    async fn upsert_memory(&self, mem: UpsertMemory) -> Result<Uuid, PorqueMemoryError> {
+    async fn upsert_memory(
+        &self,
+        scope: &AgentScope,
+        mem: UpsertMemory,
+    ) -> Result<Uuid, PorqueMemoryError> {
         let id = mem.id.unwrap_or_else(Uuid::new_v4);
+        let agent_key = scope.as_db_key();
         let valid_from = mem.valid_from.unwrap_or_else(Utc::now);
 
         let mut tx = self.pool.begin().await?;
 
-        sqlx::query(
+        if let Some(sup_id) = mem.supersedes_id {
+            let sup_agent: Option<String> =
+                sqlx::query_scalar("SELECT agent_id FROM memories WHERE id = $1")
+                    .bind(sup_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            match sup_agent {
+                Some(existing) if existing == agent_key.as_ref() => {}
+                Some(_) => {
+                    tx.rollback().await?;
+                    return Err(PorqueMemoryError::Conflict(format!(
+                        "supersedes_id {sup_id} belongs to a different agent scope"
+                    )));
+                }
+                None => {
+                    tx.rollback().await?;
+                    return Err(PorqueMemoryError::MemoryNotFound(sup_id));
+                }
+            }
+        }
+
+        let affected = sqlx::query(
             r#"INSERT INTO memories (
-                     id, content, summary, memory_type, valid_from, valid_until,
+                     id, agent_id, content, summary, memory_type, valid_from, valid_until,
                      confidence, importance, applies_when, projects, domain,
                      supersedes_id, source_turn_id, state, retrieval_count, last_reinforced, created_at, updated_at)
-                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14, 0, NULL, NOW(), NOW())
+                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15, 0, NULL, NOW(), NOW())
                  ON CONFLICT (id) DO UPDATE SET
                    content = EXCLUDED.content,
                    summary = EXCLUDED.summary,
@@ -311,9 +386,11 @@ impl PorqueMemoryStore for PostgresMemoryStore {
                    supersedes_id = EXCLUDED.supersedes_id,
                    source_turn_id = EXCLUDED.source_turn_id,
                    state = EXCLUDED.state,
-                   updated_at = NOW()"#,
+                   updated_at = NOW()
+                 WHERE memories.agent_id = EXCLUDED.agent_id"#,
         )
         .bind(id)
+        .bind(agent_key.as_ref())
         .bind(&mem.content)
         .bind(mem.summary.as_deref())
         .bind(mem.memory_type.as_str())
@@ -328,11 +405,23 @@ impl PorqueMemoryStore for PostgresMemoryStore {
         .bind(mem.source_turn_id)
         .bind(&mem.state)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+
+        if affected == 0 {
+            tx.rollback().await?;
+            return Err(PorqueMemoryError::Conflict(format!(
+                "memory {id} belongs to a different agent scope"
+            )));
+        }
 
         if mem.enqueue_index {
-            let payload =
-                finalize_memory_qdrant_payload(mem.qdrant_payload.clone(), id, &mem.memory_type)?;
+            let payload = finalize_memory_qdrant_payload(
+                scope,
+                mem.qdrant_payload.clone(),
+                id,
+                &mem.memory_type,
+            )?;
             self.ensure_outbox_upsert_in_tx(&mut *tx, id, payload)
                 .await?;
         }
@@ -341,24 +430,33 @@ impl PorqueMemoryStore for PostgresMemoryStore {
         Ok(id)
     }
 
-    async fn fetch_memories(&self, ids: &[Uuid]) -> Result<Vec<MemoryRecord>, PorqueMemoryError> {
+    async fn fetch_memories(
+        &self,
+        scope: &AgentScope,
+        ids: &[Uuid],
+    ) -> Result<Vec<MemoryRecord>, PorqueMemoryError> {
         if ids.is_empty() {
             return Ok(vec![]);
         }
-        let rows =
-            sqlx::query_as::<_, MemorySqlRow>(r#"SELECT * FROM memories WHERE id = ANY($1)"#)
-                .bind(ids)
-                .fetch_all(&self.pool)
-                .await?;
+        let agent_key = scope.as_db_key();
+        let rows = sqlx::query_as::<_, MemorySqlRow>(
+            r#"SELECT * FROM memories WHERE agent_id = $1 AND id = ANY($2)"#,
+        )
+        .bind(agent_key.as_ref())
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter().map(|r| r.into_record()).collect()
     }
 
     async fn fallback_candidates(
         &self,
+        scope: &AgentScope,
         anchor: DateTime<Utc>,
         lexical: Option<&str>,
         limit: i64,
     ) -> Result<Vec<MemoryRecord>, PorqueMemoryError> {
+        let agent_key = scope.as_db_key();
         let lexical = lexical.map(|s| s.trim()).filter(|s| !s.is_empty());
         let rows = match lexical {
             Some(l) => {
@@ -374,23 +472,25 @@ impl PorqueMemoryStore for PostgresMemoryStore {
                                     COALESCE(applies_when::text, '')
                                   ) AS doc_ts
                              FROM memories
-                            WHERE valid_from <= $1
-                              AND (valid_until IS NULL OR valid_until > $1)
+                            WHERE agent_id = $1
+                              AND valid_from <= $2
+                              AND (valid_until IS NULL OR valid_until > $2)
                          )
-                         SELECT id, content, summary, memory_type, valid_from, valid_until,
+                         SELECT id, agent_id, content, summary, memory_type, valid_from, valid_until,
                                 confidence, importance, applies_when, projects, domain,
                                 supersedes_id, source_turn_id, retrieval_count, last_reinforced, state,
                                 created_at, updated_at
                            FROM cand
-                          WHERE doc_ts @@ websearch_to_tsquery('simple', $2::text)
-                             OR content ILIKE $3 OR COALESCE(summary, '') ILIKE $3 OR
-                                COALESCE(domain, '') ILIKE $3 OR
-                                CAST(applies_when AS TEXT) ILIKE $3
+                          WHERE doc_ts @@ websearch_to_tsquery('simple', $3::text)
+                             OR content ILIKE $4 OR COALESCE(summary, '') ILIKE $4 OR
+                                COALESCE(domain, '') ILIKE $4 OR
+                                CAST(applies_when AS TEXT) ILIKE $4
                           ORDER BY
-                            ts_rank_cd(doc_ts, websearch_to_tsquery('simple', $2::text)) DESC,
+                            ts_rank_cd(doc_ts, websearch_to_tsquery('simple', $3::text)) DESC,
                             updated_at DESC
-                          LIMIT $4"#,
+                          LIMIT $5"#,
                 )
+                .bind(agent_key.as_ref())
                 .bind(anchor)
                 .bind(l)
                 .bind(&like)
@@ -402,11 +502,13 @@ impl PorqueMemoryStore for PostgresMemoryStore {
                 sqlx::query_as::<_, MemorySqlRow>(
                     r#"SELECT *
                        FROM memories
-                       WHERE valid_from <= $1
-                         AND (valid_until IS NULL OR valid_until > $1)
+                       WHERE agent_id = $1
+                         AND valid_from <= $2
+                         AND (valid_until IS NULL OR valid_until > $2)
                        ORDER BY updated_at DESC
-                       LIMIT $2"#,
+                       LIMIT $3"#,
                 )
+                .bind(agent_key.as_ref())
                 .bind(anchor)
                 .bind(limit)
                 .fetch_all(&self.pool)
@@ -419,14 +521,17 @@ impl PorqueMemoryStore for PostgresMemoryStore {
 
     async fn append_retrieval_logs(
         &self,
+        scope: &AgentScope,
         rows: &[RetrievalLogEntry],
     ) -> Result<(), PorqueMemoryError> {
+        let agent_key = scope.as_db_key();
         for r in rows {
             sqlx::query(
                 r#"INSERT INTO retrieval_log (
-                             retrieval_query_id, session_id, memory_id, action, scores_json)
-                       VALUES ($1,$2,$3,$4,$5)"#,
+                             agent_id, retrieval_query_id, session_id, memory_id, action, scores_json)
+                       VALUES ($1,$2,$3,$4,$5,$6)"#,
             )
+            .bind(agent_key.as_ref())
             .bind(r.retrieval_query_id)
             .bind(r.session_id)
             .bind(r.memory_id)
@@ -440,12 +545,14 @@ impl PorqueMemoryStore for PostgresMemoryStore {
 
     async fn apply_reinforcement(
         &self,
+        scope: &AgentScope,
         memory_id: Uuid,
         outcome: PathwayOutcome,
         correction_hint: Option<InsertSuccessorHint>,
         query_correlation_id: Option<Uuid>,
         session_id: Option<Uuid>,
     ) -> Result<(), PorqueMemoryError> {
+        let agent_key = scope.as_db_key();
         match outcome {
             PathwayOutcome::Retrieved => {
                 sqlx::query(
@@ -453,9 +560,10 @@ impl PorqueMemoryStore for PostgresMemoryStore {
                          SET retrieval_count = retrieval_count + 1,
                              last_reinforced = NOW(),
                              updated_at = NOW()
-                         WHERE id = $1"#,
+                         WHERE id = $1 AND agent_id = $2"#,
                 )
                 .bind(memory_id)
+                .bind(agent_key.as_ref())
                 .execute(&self.pool)
                 .await?;
             }
@@ -463,9 +571,10 @@ impl PorqueMemoryStore for PostgresMemoryStore {
                 sqlx::query(
                     r#"UPDATE memories
                          SET importance = GREATEST(0.05, importance * 0.97), updated_at = NOW()
-                         WHERE id = $1"#,
+                         WHERE id = $1 AND agent_id = $2"#,
                 )
                 .bind(memory_id)
+                .bind(agent_key.as_ref())
                 .execute(&self.pool)
                 .await?;
             }
@@ -478,11 +587,23 @@ impl PorqueMemoryStore for PostgresMemoryStore {
                         action: "miss".into(),
                         scores_json: json!({"note":"miss_but_needed"}),
                     };
-                    self.append_retrieval_logs(&[entry]).await?;
+                    self.append_retrieval_logs(scope, &[entry]).await?;
                 }
             }
             PathwayOutcome::RetrievedCorrected => {
                 let mut tx = self.pool.begin().await?;
+
+                let prev = PostgresMemoryStore::fetch_one_tx(&mut tx, memory_id).await?;
+                let Some(prev) = prev else {
+                    tx.rollback().await?;
+                    return Err(PorqueMemoryError::MemoryNotFound(memory_id));
+                };
+                if prev.agent_id != agent_key.as_ref() {
+                    tx.rollback().await?;
+                    return Err(PorqueMemoryError::Conflict(format!(
+                        "memory {memory_id} belongs to a different agent scope"
+                    )));
+                }
 
                 sqlx::query(
                     r#"UPDATE memories
@@ -490,18 +611,15 @@ impl PorqueMemoryStore for PostgresMemoryStore {
                              importance = GREATEST(0.05, importance * 0.85),
                              state = 'contested',
                              updated_at = NOW()
-                         WHERE id = $1"#,
+                         WHERE id = $1 AND agent_id = $2"#,
                 )
                 .bind(memory_id)
+                .bind(agent_key.as_ref())
                 .execute(&mut *tx)
                 .await?;
 
-                let prev = PostgresMemoryStore::fetch_one_tx(&mut tx, memory_id).await?;
-
-                let Some(prev) = prev else {
-                    tx.rollback().await?;
-                    return Err(PorqueMemoryError::MemoryNotFound(memory_id));
-                };
+                let discounted_confidence = prev.confidence * 0.6;
+                let discounted_importance = (prev.importance * 0.85).max(0.05);
 
                 if let Some(h) = correction_hint {
                     let new_id = Uuid::new_v4();
@@ -509,25 +627,26 @@ impl PorqueMemoryStore for PostgresMemoryStore {
                     let dom = prev.domain.clone().filter(|s| !s.trim().is_empty());
                     sqlx::query(
                         r#"INSERT INTO memories (
-                               id, content, summary, memory_type,
+                               id, agent_id, content, summary, memory_type,
                                valid_from, valid_until, confidence, importance,
                                applies_when,
                                projects, domain, supersedes_id,
                                retrieval_count, state, created_at, updated_at)
                            VALUES (
-                               $1,$2,$3,'interaction',
+                               $1,$2,$3,$4,'interaction',
                                NOW(), NULL,
-                               LEAST(GREATEST(0.0, $4 * 0.5), 1.0),
-                               GREATEST(0.05, $5),
+                               LEAST(GREATEST(0.0, $5 * 0.5), 1.0),
+                               GREATEST(0.05, $6),
                                NULL::jsonb,
-                               $6,$7,$8,
+                               $7,$8,$9,
                                0,'stable',NOW(),NOW())"#,
                     )
                     .bind(new_id)
+                    .bind(agent_key.as_ref())
                     .bind(h.content.clone())
                     .bind(h.summary.as_deref())
-                    .bind(prev.confidence)
-                    .bind(prev.importance)
+                    .bind(discounted_confidence)
+                    .bind(discounted_importance)
                     .bind(proj.as_slice())
                     .bind(dom.as_deref())
                     .bind(memory_id)
@@ -596,13 +715,19 @@ impl PorqueMemoryStore for PostgresMemoryStore {
         Ok(())
     }
 
-    async fn fetch_latest_profile(&self) -> Result<Option<UserProfileVersion>, PorqueMemoryError> {
+    async fn fetch_latest_profile(
+        &self,
+        scope: &AgentScope,
+    ) -> Result<Option<UserProfileVersion>, PorqueMemoryError> {
+        let agent_key = scope.as_db_key();
         let row = sqlx::query_as::<_, ProfileSqlRow>(
             r#"SELECT id, version, profile_data, derived_from, created_at, supersedes_id
                      FROM user_profile
+                     WHERE agent_id = $1
                      ORDER BY version DESC, created_at DESC
                      LIMIT 1"#,
         )
+        .bind(agent_key.as_ref())
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|r| r.into_version()))
@@ -610,20 +735,45 @@ impl PorqueMemoryStore for PostgresMemoryStore {
 
     async fn insert_profile_version(
         &self,
+        scope: &AgentScope,
         row: InsertProfileVersion,
     ) -> Result<Uuid, PorqueMemoryError> {
         let id = row.id.unwrap_or_else(Uuid::new_v4);
+        let agent_key = scope.as_db_key();
+
+        if let Some(sup_id) = row.supersedes_id {
+            let sup_agent: Option<String> =
+                sqlx::query_scalar("SELECT agent_id FROM user_profile WHERE id = $1")
+                    .bind(sup_id)
+                    .fetch_optional(&self.pool)
+                    .await?;
+            match sup_agent {
+                Some(existing) if existing == agent_key.as_ref() => {}
+                Some(_) => {
+                    return Err(PorqueMemoryError::Conflict(format!(
+                        "profile supersedes_id {sup_id} belongs to a different agent scope"
+                    )));
+                }
+                None => {
+                    return Err(PorqueMemoryError::NotFound(format!(
+                        "profile {sup_id} not found"
+                    )));
+                }
+            }
+        }
+
         let out = sqlx::query_scalar::<_, Uuid>(
             r#"INSERT INTO user_profile (
-                     id, version, profile_data, derived_from, supersedes_id)
-                   VALUES ($1, $2, $3, $4, $5)
-                 ON CONFLICT (version) DO UPDATE SET
+                     id, agent_id, version, profile_data, derived_from, supersedes_id)
+                   VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (agent_id, version) DO UPDATE SET
                    profile_data = EXCLUDED.profile_data,
                    derived_from = EXCLUDED.derived_from,
                    supersedes_id = COALESCE(EXCLUDED.supersedes_id, user_profile.supersedes_id)
                  RETURNING id"#,
         )
         .bind(id)
+        .bind(agent_key.as_ref())
         .bind(row.version)
         .bind(row.profile_data)
         .bind(row.derived_from.as_slice())
@@ -633,12 +783,17 @@ impl PorqueMemoryStore for PostgresMemoryStore {
         Ok(out)
     }
 
-    async fn upsert_goal(&self, row: UpsertGoal) -> Result<Uuid, PorqueMemoryError> {
+    async fn upsert_goal(
+        &self,
+        scope: &AgentScope,
+        row: UpsertGoal,
+    ) -> Result<Uuid, PorqueMemoryError> {
         let id = row.id.unwrap_or_else(Uuid::new_v4);
+        let agent_key = scope.as_db_key();
         let out = sqlx::query_scalar::<_, Uuid>(
             r#"INSERT INTO goals (
-                     id, statement, goal_type, status, confidence, derived_from)
-                   VALUES ($1,$2,$3,$4,$5,$6)
+                     id, agent_id, statement, goal_type, status, confidence, derived_from)
+                   VALUES ($1,$2,$3,$4,$5,$6,$7)
                  ON CONFLICT (id) DO UPDATE SET
                    statement = EXCLUDED.statement,
                    goal_type = EXCLUDED.goal_type,
@@ -646,32 +801,41 @@ impl PorqueMemoryStore for PostgresMemoryStore {
                    confidence = EXCLUDED.confidence,
                    derived_from = EXCLUDED.derived_from,
                    updated_at = NOW()
+                 WHERE goals.agent_id = EXCLUDED.agent_id
                  RETURNING id"#,
         )
         .bind(id)
+        .bind(agent_key.as_ref())
         .bind(row.statement)
         .bind(row.goal_type)
         .bind(row.status)
         .bind(row.confidence as f64)
         .bind(row.derived_from.as_slice())
-        .fetch_one(&self.pool)
-        .await?;
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| {
+            PorqueMemoryError::Conflict(format!("goal {id} belongs to a different agent scope"))
+        })?;
         Ok(out)
     }
 
     async fn fetch_active_goals_by_ids(
         &self,
+        scope: &AgentScope,
         ids: &[Uuid],
     ) -> Result<Vec<GoalRecord>, PorqueMemoryError> {
         if ids.is_empty() {
             return Ok(vec![]);
         }
+        let agent_key = scope.as_db_key();
         let rows = sqlx::query_as::<_, GoalSqlRow>(
             r#"SELECT id, statement, goal_type, status, confidence, derived_from, created_at, updated_at
                      FROM goals
-                     WHERE id = ANY($1)
+                     WHERE agent_id = $1
+                       AND id = ANY($2)
                        AND LOWER(status) = 'active'"#,
         )
+        .bind(agent_key.as_ref())
         .bind(ids)
         .fetch_all(&self.pool)
         .await?;
@@ -680,18 +844,22 @@ impl PorqueMemoryStore for PostgresMemoryStore {
 
     async fn fetch_latest_active_goals(
         &self,
+        scope: &AgentScope,
         limit: i64,
     ) -> Result<Vec<GoalRecord>, PorqueMemoryError> {
         if limit <= 0 {
             return Ok(Vec::new());
         }
+        let agent_key = scope.as_db_key();
         let rows = sqlx::query_as::<_, GoalSqlRow>(
             r#"SELECT id, statement, goal_type, status, confidence, derived_from, created_at, updated_at
                      FROM goals
-                     WHERE LOWER(status) = 'active'
+                     WHERE agent_id = $1
+                       AND LOWER(status) = 'active'
                      ORDER BY updated_at DESC
-                     LIMIT $1"#,
+                     LIMIT $2"#,
         )
+        .bind(agent_key.as_ref())
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -700,23 +868,33 @@ impl PorqueMemoryStore for PostgresMemoryStore {
 
     async fn superseded_targets_among_ids(
         &self,
+        scope: &AgentScope,
         ids: &[Uuid],
     ) -> Result<Vec<Uuid>, PorqueMemoryError> {
         if ids.is_empty() {
             return Ok(vec![]);
         }
+        let agent_key = scope.as_db_key();
         Ok(sqlx::query_scalar::<_, Uuid>(
             r#"SELECT DISTINCT supersedes_id
                      FROM memories
-                     WHERE supersedes_id IS NOT NULL
-                       AND supersedes_id = ANY($1)"#,
+                     WHERE agent_id = $1
+                       AND supersedes_id IS NOT NULL
+                       AND supersedes_id = ANY($2)"#,
         )
+        .bind(agent_key.as_ref())
         .bind(ids)
         .fetch_all(&self.pool)
         .await?)
     }
 
-    async fn upsert_memory_edge(&self, row: UpsertMemoryEdge) -> Result<(), PorqueMemoryError> {
+    async fn upsert_memory_edge(
+        &self,
+        scope: &AgentScope,
+        row: UpsertMemoryEdge,
+    ) -> Result<(), PorqueMemoryError> {
+        self.verify_memory_scope(scope, row.from_id).await?;
+        self.verify_memory_scope(scope, row.to_id).await?;
         sqlx::query(
             r#"INSERT INTO memory_edges (from_id, to_id, edge_type, weight)
                      VALUES ($1,$2,$3,$4)
@@ -734,17 +912,27 @@ impl PorqueMemoryStore for PostgresMemoryStore {
 
     async fn delete_memory_edge(
         &self,
+        scope: &AgentScope,
         from_id: Uuid,
         to_id: Uuid,
         edge_type: MemoryEdgeType,
     ) -> Result<(), PorqueMemoryError> {
+        let agent_key = scope.as_db_key();
         sqlx::query(
-            r#"DELETE FROM memory_edges
-               WHERE from_id = $1 AND to_id = $2 AND edge_type = $3"#,
+            r#"DELETE FROM memory_edges e
+               USING memories m1, memories m2
+               WHERE e.from_id = $1
+                 AND e.to_id = $2
+                 AND e.edge_type = $3
+                 AND m1.id = e.from_id
+                 AND m2.id = e.to_id
+                 AND m1.agent_id = $4
+                 AND m2.agent_id = $4"#,
         )
         .bind(from_id)
         .bind(to_id)
         .bind(edge_type.as_str())
+        .bind(agent_key.as_ref())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -752,14 +940,21 @@ impl PorqueMemoryStore for PostgresMemoryStore {
 
     async fn fetch_memory_edges_touching(
         &self,
+        scope: &AgentScope,
         memory_id: Uuid,
     ) -> Result<Vec<MemoryEdge>, PorqueMemoryError> {
+        let agent_key = scope.as_db_key();
         let rows = sqlx::query_as::<_, EdgeSqlRow>(
-            r#"SELECT from_id, to_id, edge_type, weight
-                     FROM memory_edges
-                     WHERE from_id = $1 OR to_id = $1"#,
+            r#"SELECT e.from_id, e.to_id, e.edge_type, e.weight
+                     FROM memory_edges e
+                     JOIN memories m1 ON m1.id = e.from_id
+                     JOIN memories m2 ON m2.id = e.to_id
+                     WHERE (e.from_id = $1 OR e.to_id = $1)
+                       AND m1.agent_id = $2
+                       AND m2.agent_id = $2"#,
         )
         .bind(memory_id)
+        .bind(agent_key.as_ref())
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(|r| r.into_edge()).collect()
@@ -767,8 +962,11 @@ impl PorqueMemoryStore for PostgresMemoryStore {
 
     async fn insert_contradiction(
         &self,
+        scope: &AgentScope,
         row: UpsertContradictionEntry,
     ) -> Result<Uuid, PorqueMemoryError> {
+        self.verify_memory_scope(scope, row.memory_a_id).await?;
+        self.verify_memory_scope(scope, row.memory_b_id).await?;
         let id = sqlx::query_scalar::<_, Uuid>(
             r#"INSERT INTO contradictions (memory_a_id, memory_b_id, domain, state, detected_at)
                        VALUES ($1,$2,$3,$4,NOW())
@@ -785,30 +983,42 @@ impl PorqueMemoryStore for PostgresMemoryStore {
 
     async fn fetch_contradictions_for_memory(
         &self,
+        scope: &AgentScope,
         memory_id: Uuid,
         include_resolved: bool,
     ) -> Result<Vec<ContradictionRecord>, PorqueMemoryError> {
+        let agent_key = scope.as_db_key();
         let rows = if include_resolved {
             sqlx::query_as::<_, ContradictionSqlRow>(
-                r#"SELECT id, memory_a_id, memory_b_id, domain, state, resolution,
-                              detected_at, resolved_at
-                       FROM contradictions
-                       WHERE memory_a_id = $1 OR memory_b_id = $1
-                       ORDER BY detected_at DESC"#,
+                r#"SELECT c.id, c.memory_a_id, c.memory_b_id, c.domain, c.state, c.resolution,
+                              c.detected_at, c.resolved_at
+                       FROM contradictions c
+                       JOIN memories ma ON ma.id = c.memory_a_id
+                       JOIN memories mb ON mb.id = c.memory_b_id
+                       WHERE (c.memory_a_id = $1 OR c.memory_b_id = $1)
+                         AND ma.agent_id = $2
+                         AND mb.agent_id = $2
+                       ORDER BY c.detected_at DESC"#,
             )
             .bind(memory_id)
+            .bind(agent_key.as_ref())
             .fetch_all(&self.pool)
             .await?
         } else {
             sqlx::query_as::<_, ContradictionSqlRow>(
-                r#"SELECT id, memory_a_id, memory_b_id, domain, state, resolution,
-                              detected_at, resolved_at
-                       FROM contradictions
-                       WHERE (memory_a_id = $1 OR memory_b_id = $1)
-                         AND lower(trim(state)) != 'resolved'
-                       ORDER BY detected_at DESC"#,
+                r#"SELECT c.id, c.memory_a_id, c.memory_b_id, c.domain, c.state, c.resolution,
+                              c.detected_at, c.resolved_at
+                       FROM contradictions c
+                       JOIN memories ma ON ma.id = c.memory_a_id
+                       JOIN memories mb ON mb.id = c.memory_b_id
+                       WHERE (c.memory_a_id = $1 OR c.memory_b_id = $1)
+                         AND ma.agent_id = $2
+                         AND mb.agent_id = $2
+                         AND lower(trim(c.state)) != 'resolved'
+                       ORDER BY c.detected_at DESC"#,
             )
             .bind(memory_id)
+            .bind(agent_key.as_ref())
             .fetch_all(&self.pool)
             .await?
         };
@@ -818,19 +1028,26 @@ impl PorqueMemoryStore for PostgresMemoryStore {
 
     async fn fetch_active_contradictions_touching_any(
         &self,
+        scope: &AgentScope,
         ids: &[Uuid],
     ) -> Result<Vec<ContradictionRecord>, PorqueMemoryError> {
         if ids.is_empty() {
             return Ok(vec![]);
         }
+        let agent_key = scope.as_db_key();
         let rows = sqlx::query_as::<_, ContradictionSqlRow>(
-            r#"SELECT id, memory_a_id, memory_b_id, domain, state, resolution,
-                      detected_at, resolved_at
-                 FROM contradictions
-                WHERE lower(trim(state)) != 'resolved'
-                  AND (memory_a_id = ANY($1) OR memory_b_id = ANY($1))
-                ORDER BY id ASC"#,
+            r#"SELECT c.id, c.memory_a_id, c.memory_b_id, c.domain, c.state, c.resolution,
+                      c.detected_at, c.resolved_at
+                 FROM contradictions c
+                 JOIN memories ma ON ma.id = c.memory_a_id
+                 JOIN memories mb ON mb.id = c.memory_b_id
+                WHERE lower(trim(c.state)) != 'resolved'
+                  AND ma.agent_id = $1
+                  AND mb.agent_id = $1
+                  AND (c.memory_a_id = ANY($2) OR c.memory_b_id = ANY($2))
+                ORDER BY c.id ASC"#,
         )
+        .bind(agent_key.as_ref())
         .bind(ids)
         .fetch_all(&self.pool)
         .await?;
@@ -840,21 +1057,46 @@ impl PorqueMemoryStore for PostgresMemoryStore {
 
     async fn resolve_contradiction_record(
         &self,
+        scope: &AgentScope,
         id: Uuid,
         hint: ContradictionResolve,
     ) -> Result<(), PorqueMemoryError> {
+        let agent_key = scope.as_db_key();
+        let existing: Option<String> = sqlx::query_scalar(
+            r#"SELECT ma.agent_id
+                 FROM contradictions c
+                 JOIN memories ma ON ma.id = c.memory_a_id
+                WHERE c.id = $1"#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(owner) = existing {
+            if owner != agent_key.as_ref() {
+                return Err(PorqueMemoryError::Conflict(format!(
+                    "contradiction {id} belongs to a different agent scope"
+                )));
+            }
+        }
+
         let mark_resolved = hint.state.eq_ignore_ascii_case("resolved");
         sqlx::query(
-            r#"UPDATE contradictions
-                   SET resolution = COALESCE($2, resolution),
+            r#"UPDATE contradictions c
+                   SET resolution = COALESCE($2, c.resolution),
                        state = $3,
-                       resolved_at = CASE WHEN $4 THEN NOW() ELSE resolved_at END
-                 WHERE id = $1"#,
+                       resolved_at = CASE WHEN $4 THEN NOW() ELSE c.resolved_at END
+                 FROM memories ma, memories mb
+                WHERE c.id = $1
+                  AND ma.id = c.memory_a_id
+                  AND mb.id = c.memory_b_id
+                  AND ma.agent_id = $5
+                  AND mb.agent_id = $5"#,
         )
         .bind(id)
         .bind(hint.resolution.as_deref())
         .bind(&hint.state)
         .bind(mark_resolved)
+        .bind(agent_key.as_ref())
         .execute(&self.pool)
         .await?;
         Ok(())

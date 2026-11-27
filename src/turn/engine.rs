@@ -22,6 +22,7 @@ use crate::personality::{
     assemble, assemble_dynamic, detect_mode_with_system_one, restructuring_supplement_md,
     PromptHarnessInput,
 };
+use crate::scope::AgentScope;
 use crate::storage::{
     drain_memory_outbox_with_embedder, HotContextCache, InsertTurn, MemoryVectorIndex,
     PorqueMemoryStore, PostgresMemoryStore, TurnStore, UpsertMemory, WarmPathBlobCache,
@@ -33,7 +34,7 @@ use super::types::{ConversationMode, CreateTurnRequest, SessionRecord, TurnRecor
 
 const RECENT_TURN_LIMIT: i64 = 6;
 
-/// Retrieval + prompt context prepared for an external agent loop (e.g. Harn).
+/// Retrieval + prompt context prepared for an external agent loop (e.g. Harn, Mancer, Coven).
 #[derive(Debug, Clone)]
 pub struct TurnContextPacket {
     pub mode: ConversationMode,
@@ -59,6 +60,18 @@ pub struct TurnEngine {
     llm: Option<LlmClient>,
     system_one: Option<SystemOneClient>,
     graph_context: Arc<dyn GraphContextSource>,
+}
+
+pub(crate) fn session_hint_cache_key(scope: &AgentScope, session_id: Uuid) -> String {
+    format!("{}:session:{session_id}", scope.as_db_key())
+}
+
+pub(crate) fn session_profile_cache_key(scope: &AgentScope, session_id: Uuid) -> String {
+    format!("{}:session:{session_id}:profile", scope.as_db_key())
+}
+
+pub(crate) fn session_goals_cache_key(scope: &AgentScope, session_id: Uuid) -> String {
+    format!("{}:session:{session_id}:goals", scope.as_db_key())
 }
 
 impl TurnEngine {
@@ -91,23 +104,39 @@ impl TurnEngine {
 
     pub async fn create_session(
         &self,
+        scope: &AgentScope,
         metadata: serde_json::Value,
     ) -> Result<SessionRecord, PorqueError> {
-        Ok(self.turn_store.create_session(None, metadata).await?)
+        Ok(self
+            .turn_store
+            .create_session(scope, None, metadata)
+            .await?)
     }
 
-    /// Create a session with a fixed id when missing (idempotent for reconnects).
+    /// Create a session with a fixed id when missing (idempotent for reconnects within `scope`).
+    /// Rejects cross-scope access if `session_id` already belongs to another `AgentScope`.
     pub async fn ensure_session(
         &self,
+        scope: &AgentScope,
         session_id: Uuid,
         metadata: serde_json::Value,
     ) -> Result<SessionRecord, PorqueError> {
-        match self.turn_store.get_session(session_id).await {
+        match self.turn_store.get_session(scope, session_id).await {
             Ok(session) => Ok(session),
-            Err(_) => Ok(self
-                .turn_store
-                .create_session(Some(session_id), metadata)
-                .await?),
+            Err(PorqueMemoryError::SessionNotFound(_)) => {
+                match self
+                    .turn_store
+                    .create_session(scope, Some(session_id), metadata)
+                    .await
+                {
+                    Ok(created) => Ok(created),
+                    Err(PorqueMemoryError::Database(_)) => {
+                        Ok(self.turn_store.get_session(scope, session_id).await?)
+                    }
+                    Err(err) => Err(err.into()),
+                }
+            }
+            Err(err) => Err(err.into()),
         }
     }
 
@@ -121,19 +150,25 @@ impl TurnEngine {
         self.vector_index.as_ref()
     }
 
-    pub async fn list_turns(&self, session_id: Uuid) -> Result<Vec<TurnRecord>, PorqueError> {
-        self.turn_store.get_session(session_id).await?;
+    pub async fn list_turns(
+        &self,
+        scope: &AgentScope,
+        session_id: Uuid,
+    ) -> Result<Vec<TurnRecord>, PorqueError> {
+        self.turn_store.get_session(scope, session_id).await?;
         let mut turns = self
             .turn_store
-            .list_recent_turns(session_id, RECENT_TURN_LIMIT)
+            .list_recent_turns(scope, session_id, RECENT_TURN_LIMIT)
             .await?;
         turns.reverse();
         Ok(turns)
     }
 
     /// Prepare retrieval context and dynamic prompt markdown for an external agent loop.
+    #[allow(clippy::too_many_arguments)]
     pub async fn prepare_turn_context(
         &self,
+        scope: &AgentScope,
         session_id: Uuid,
         input: &str,
         modality: &str,
@@ -141,7 +176,7 @@ impl TurnEngine {
         active_goal_ids: &[Uuid],
         active_projects: &[String],
     ) -> Result<TurnContextPacket, PorqueError> {
-        self.turn_store.get_session(session_id).await?;
+        self.turn_store.get_session(scope, session_id).await?;
 
         let retrieval_query_id = Uuid::new_v4();
         let (mode_result, query_vector) = tokio::join!(
@@ -163,16 +198,21 @@ impl TurnEngine {
         };
 
         let retriever = self.build_retriever();
-        let recent = self.fetch_recent_turns(session_id).await?;
-        let retrieve_opts = self.retrieve_opts_for_session(session_id, input);
+        let recent = self.fetch_recent_turns(scope, session_id).await?;
+        let retrieve_opts = self.retrieve_opts_for_session(scope, session_id, Some(input));
 
         let graph_messages = messages_for_turn(&recent, input);
-        let group_id = session_id.to_string();
+        let group_id = scope.graphiti_group_id().into_owned();
         let max_facts = self.config.graphiti_max_facts;
         let graph_client = self.graph_context.clone();
 
-        let retrieve_fut =
-            retriever.retrieve(&query, retrieval_query_id, Some(session_id), retrieve_opts);
+        let retrieve_fut = retriever.retrieve(
+            scope,
+            &query,
+            retrieval_query_id,
+            Some(session_id),
+            retrieve_opts,
+        );
         let graph_fut = graph_client.fetch_context(&group_id, &graph_messages, max_facts);
 
         let (retrieve_result, graph_snapshot) = tokio::join!(retrieve_fut, graph_fut);
@@ -188,10 +228,11 @@ impl TurnEngine {
             crate::graphiti::GraphContextDegraded::Error { detail } => Some(detail.clone()),
         };
 
-        let restructuring_domains = active_restructuring_domains(self.memory_store.pool()).await?;
+        let restructuring_domains =
+            active_restructuring_domains(self.memory_store.pool(), scope).await?;
         let restructuring_md = restructuring_supplement_md(&retrieval, &restructuring_domains);
 
-        let harness_md = self.build_harness_prompt_section().await?;
+        let harness_md = self.build_harness_prompt_section(scope).await?;
 
         let assembled = assemble_dynamic(PromptHarnessInput {
             mode: mode_result.mode,
@@ -219,15 +260,19 @@ impl TurnEngine {
     }
 
     /// Persist a turn completed by an external agent loop (no LLM call inside Porque).
+    #[allow(clippy::too_many_arguments)]
     pub async fn persist_external_turn(
         &self,
+        scope: &AgentScope,
         session_id: Uuid,
+        external_agent: &str,
         input: &str,
         response: &str,
         modality: &str,
         ctx: &TurnContextPacket,
     ) -> Result<TurnRecord, PorqueError> {
-        self.turn_store.get_session(session_id).await?;
+        self.turn_store.get_session(scope, session_id).await?;
+        let agent_key = scope.as_db_key();
 
         let profile_version = ctx.retrieval.profile_snapshot.as_ref().map(|p| p.version);
         let restructuring_state = serde_json::json!({
@@ -243,43 +288,47 @@ impl TurnEngine {
                 "disabled"
             };
         let context_snapshot = serde_json::json!({
+            "agent_id": agent_key,
             "retrieval_item_ids": ctx.retrieval.items.iter().map(|i| i.memory.id).collect::<Vec<_>>(),
             "goal_ids": ctx.retrieval.active_goals.iter().map(|g| g.id).collect::<Vec<_>>(),
             "graph_fact_ids": ctx.graph_fact_ids,
             "graphiti_ingest": graphiti_ingest,
             "graphiti_degraded": ctx.graphiti_degraded,
-            "external_agent": "harn",
+            "external_agent": external_agent,
         });
 
-        let turn_number = self.turn_store.next_turn_number(session_id).await?;
+        let turn_number = self.turn_store.next_turn_number(scope, session_id).await?;
         let turn = self
             .turn_store
-            .insert_turn(InsertTurn {
-                id: None,
-                session_id,
-                turn_number,
-                input: input.to_string(),
-                modality: modality.to_string(),
-                mode: ctx.mode.as_str().to_string(),
-                mode_confidence: ctx.mode_confidence,
-                system_prompt_hash: ctx.dynamic_prompt_hash.clone(),
-                retrieval_query_id: ctx.retrieval_query_id,
-                restructuring_state: restructuring_state.clone(),
-                profile_version,
-                context_snapshot: context_snapshot.clone(),
-            })
+            .insert_turn(
+                scope,
+                InsertTurn {
+                    id: None,
+                    session_id,
+                    turn_number,
+                    input: input.to_string(),
+                    modality: modality.to_string(),
+                    mode: ctx.mode.as_str().to_string(),
+                    mode_confidence: ctx.mode_confidence,
+                    system_prompt_hash: ctx.dynamic_prompt_hash.clone(),
+                    retrieval_query_id: ctx.retrieval_query_id,
+                    restructuring_state: restructuring_state.clone(),
+                    profile_version,
+                    context_snapshot: context_snapshot.clone(),
+                },
+            )
             .await?;
 
         self.turn_store
-            .update_turn_response(turn.id, response)
+            .update_turn_response(scope, turn.id, response)
             .await?;
 
-        self.distill_and_persist(&turn, response).await?;
+        self.distill_and_persist(scope, &turn, response).await?;
 
         if self.config.graphiti_url.is_some() && self.config.graphiti_ingest_enabled {
             maybe_spawn_ingest(
                 self.graph_context.clone(),
-                session_id.to_string(),
+                scope.graphiti_group_id().into_owned(),
                 turn.id,
                 input.to_string(),
                 response.to_string(),
@@ -292,13 +341,14 @@ impl TurnEngine {
             self.memory_store.pool(),
             turn.id,
             serde_json::json!({
+                "agent_id": agent_key,
                 "input": input,
                 "mode": ctx.mode.as_str(),
                 "profile_version": profile_version,
                 "response": response,
                 "retrieval_query_id": ctx.retrieval_query_id,
                 "system_prompt_hash": ctx.dynamic_prompt_hash,
-                "external_agent": "harn",
+                "external_agent": external_agent,
             }),
         )
         .await;
@@ -324,28 +374,36 @@ impl TurnEngine {
         retriever.with_system_one(self.system_one.clone())
     }
 
-    async fn fetch_recent_turns(&self, session_id: Uuid) -> Result<Vec<TurnRecord>, PorqueError> {
+    async fn fetch_recent_turns(
+        &self,
+        scope: &AgentScope,
+        session_id: Uuid,
+    ) -> Result<Vec<TurnRecord>, PorqueError> {
         let mut recent = self
             .turn_store
-            .list_recent_turns(session_id, RECENT_TURN_LIMIT)
+            .list_recent_turns(scope, session_id, RECENT_TURN_LIMIT)
             .await?;
         recent.reverse();
         Ok(recent)
     }
 
-    fn retrieve_opts_for_session(&self, session_id: Uuid, input: &str) -> RetrieveOpts {
-        let session_key = session_id.to_string();
+    fn retrieve_opts_for_session(
+        &self,
+        scope: &AgentScope,
+        session_id: Uuid,
+        lexical_snippet: Option<&str>,
+    ) -> RetrieveOpts {
         RetrieveOpts {
-            redis_hint_key: Some(format!("porque:session:{session_key}:hint")),
+            redis_hint_key: Some(session_hint_cache_key(scope, session_id)),
             profile_cache_key: self
                 .warm_cache
                 .as_ref()
-                .map(|_| format!("porque:session:{session_key}:profile")),
+                .map(|_| session_profile_cache_key(scope, session_id)),
             goals_cache_key: self
                 .warm_cache
                 .as_ref()
-                .map(|_| format!("porque:session:{session_key}:goals")),
-            lexical_fallback_snippet: Some(input.to_string()),
+                .map(|_| session_goals_cache_key(scope, session_id)),
+            lexical_fallback_snippet: lexical_snippet.map(str::to_string),
             include_non_stable_memories: true,
             redis_hints_degraded_ok: true,
             ..RetrieveOpts::default()
@@ -354,6 +412,7 @@ impl TurnEngine {
 
     pub async fn process_turn(
         &self,
+        scope: &AgentScope,
         session_id: Uuid,
         req: CreateTurnRequest,
     ) -> Result<TurnResponse, PorqueError> {
@@ -362,7 +421,8 @@ impl TurnEngine {
         }
         let llm = self.llm.as_ref().ok_or(PorqueError::TurnsDisabled)?;
 
-        self.turn_store.get_session(session_id).await?;
+        self.turn_store.get_session(scope, session_id).await?;
+        let agent_key = scope.as_db_key();
 
         let retrieval_query_id = Uuid::new_v4();
         let (mode_result, query_vector) = tokio::join!(
@@ -383,37 +443,27 @@ impl TurnEngine {
             pattern_conflict_delta_threshold: 0.08,
         };
 
-        let session_key = session_id.to_string();
-        let retrieve_opts = RetrieveOpts {
-            redis_hint_key: Some(format!("porque:session:{session_key}:hint")),
-            profile_cache_key: self
-                .warm_cache
-                .as_ref()
-                .map(|_| format!("porque:session:{session_key}:profile")),
-            goals_cache_key: self
-                .warm_cache
-                .as_ref()
-                .map(|_| format!("porque:session:{session_key}:goals")),
-            include_non_stable_memories: true,
-            redis_hints_degraded_ok: true,
-            ..RetrieveOpts::default()
-        };
-
+        let retrieve_opts = self.retrieve_opts_for_session(scope, session_id, None);
         let retriever = self.build_retriever();
 
         let mut recent = self
             .turn_store
-            .list_recent_turns(session_id, RECENT_TURN_LIMIT)
+            .list_recent_turns(scope, session_id, RECENT_TURN_LIMIT)
             .await?;
         recent.reverse();
 
         let graph_messages = messages_for_turn(&recent, &req.input);
-        let group_id = session_id.to_string();
+        let group_id = scope.graphiti_group_id().into_owned();
         let max_facts = self.config.graphiti_max_facts;
         let graph_client = self.graph_context.clone();
 
-        let retrieve_fut =
-            retriever.retrieve(&query, retrieval_query_id, Some(session_id), retrieve_opts);
+        let retrieve_fut = retriever.retrieve(
+            scope,
+            &query,
+            retrieval_query_id,
+            Some(session_id),
+            retrieve_opts,
+        );
         let graph_fut = graph_client.fetch_context(&group_id, &graph_messages, max_facts);
 
         let (retrieve_result, graph_snapshot) = tokio::join!(retrieve_fut, graph_fut);
@@ -429,10 +479,11 @@ impl TurnEngine {
             crate::graphiti::GraphContextDegraded::Error { detail } => Some(detail.clone()),
         };
 
-        let restructuring_domains = active_restructuring_domains(self.memory_store.pool()).await?;
+        let restructuring_domains =
+            active_restructuring_domains(self.memory_store.pool(), scope).await?;
         let restructuring_md = restructuring_supplement_md(&retrieval, &restructuring_domains);
 
-        let harness_md = self.build_harness_prompt_section().await?;
+        let harness_md = self.build_harness_prompt_section(scope).await?;
 
         let assembled = assemble(PromptHarnessInput {
             mode: mode_result.mode,
@@ -461,7 +512,7 @@ impl TurnEngine {
             .await?;
         let response = outcome.content.unwrap_or_default();
 
-        let turn_number = self.turn_store.next_turn_number(session_id).await?;
+        let turn_number = self.turn_store.next_turn_number(scope, session_id).await?;
         let profile_version = retrieval.profile_snapshot.as_ref().map(|p| p.version);
         let restructuring_state = serde_json::json!({
             "domains": restructuring_domains,
@@ -476,6 +527,7 @@ impl TurnEngine {
                 "disabled"
             };
         let context_snapshot = serde_json::json!({
+            "agent_id": agent_key,
             "retrieval_item_ids": retrieval.items.iter().map(|i| i.memory.id).collect::<Vec<_>>(),
             "goal_ids": retrieval.active_goals.iter().map(|g| g.id).collect::<Vec<_>>(),
             "graph_fact_ids": graph_fact_ids,
@@ -485,27 +537,30 @@ impl TurnEngine {
 
         let turn = self
             .turn_store
-            .insert_turn(InsertTurn {
-                id: None,
-                session_id,
-                turn_number,
-                input: req.input.clone(),
-                modality: req.modality.clone(),
-                mode: mode_result.mode.as_str().to_string(),
-                mode_confidence: mode_result.confidence,
-                system_prompt_hash: assembled.system_prompt_hash.clone(),
-                retrieval_query_id,
-                restructuring_state: restructuring_state.clone(),
-                profile_version,
-                context_snapshot: context_snapshot.clone(),
-            })
+            .insert_turn(
+                scope,
+                InsertTurn {
+                    id: None,
+                    session_id,
+                    turn_number,
+                    input: req.input.clone(),
+                    modality: req.modality.clone(),
+                    mode: mode_result.mode.as_str().to_string(),
+                    mode_confidence: mode_result.confidence,
+                    system_prompt_hash: assembled.system_prompt_hash.clone(),
+                    retrieval_query_id,
+                    restructuring_state: restructuring_state.clone(),
+                    profile_version,
+                    context_snapshot: context_snapshot.clone(),
+                },
+            )
             .await?;
 
         self.turn_store
-            .update_turn_response(turn.id, &response)
+            .update_turn_response(scope, turn.id, &response)
             .await?;
 
-        self.distill_and_persist(&turn, &response).await?;
+        self.distill_and_persist(scope, &turn, &response).await?;
 
         if self.config.graphiti_url.is_some() && self.config.graphiti_ingest_enabled {
             maybe_spawn_ingest(
@@ -523,6 +578,7 @@ impl TurnEngine {
             self.memory_store.pool(),
             turn.id,
             serde_json::json!({
+                "agent_id": agent_key,
                 "input": req.input,
                 "mode": mode_result.mode.as_str(),
                 "profile_version": profile_version,
@@ -547,6 +603,7 @@ impl TurnEngine {
 
     async fn distill_and_persist(
         &self,
+        scope: &AgentScope,
         turn: &TurnRecord,
         response: &str,
     ) -> Result<(), PorqueError> {
@@ -555,22 +612,22 @@ impl TurnEngine {
             return Ok(());
         }
         let distilled = distill_turn_with_fallback(self.llm.as_ref(), &turn.input, response).await;
-        self.persist_distilled_turn(turn, distilled).await
+        self.persist_distilled_turn(scope, turn, distilled).await
     }
 
     async fn persist_distilled_turn(
         &self,
+        scope: &AgentScope,
         turn: &TurnRecord,
         distilled: TurnDistillation,
     ) -> Result<(), PorqueError> {
         let label = format!("Turn {} summary", turn.turn_number);
-        let interaction_payload = self
-            .embedding_payload(&distilled.summary)
-            .await
-            .unwrap_or_else(|_| serde_json::json!({}));
+        let (interaction_payload, enqueue_index) =
+            self.embedding_payload_or_skip(&distilled.summary).await;
 
         PorqueMemoryStore::upsert_memory(
             self.memory_store.as_ref(),
+            scope,
             UpsertMemory {
                 id: None,
                 content: distilled.summary.clone(),
@@ -587,7 +644,7 @@ impl TurnEngine {
                 source_turn_id: Some(turn.id),
                 state: "stable".into(),
                 qdrant_payload: interaction_payload,
-                enqueue_index: true,
+                enqueue_index,
             },
         )
         .await?;
@@ -601,11 +658,11 @@ impl TurnEngine {
                 tracing::info!(turn_id = %turn.id, "distill: skipped fact");
                 continue;
             }
-            self.persist_distilled_fact(turn, fact).await?;
+            self.persist_distilled_fact(scope, turn, fact).await?;
         }
 
         for pattern in &distilled.patterns {
-            self.persist_distilled_pattern(turn, pattern).await?;
+            self.persist_distilled_pattern(scope, turn, pattern).await?;
         }
 
         if drain_memory_outbox_with_embedder(
@@ -625,6 +682,7 @@ impl TurnEngine {
 
     async fn persist_distilled_fact(
         &self,
+        scope: &AgentScope,
         turn: &TurnRecord,
         fact: &DistilledFact,
     ) -> Result<(), PorqueError> {
@@ -632,14 +690,18 @@ impl TurnEngine {
 
         if let Some(existing) = self
             .memory_store
-            .find_matching_active_fact(&domain, &fact.content)
+            .find_matching_active_fact(scope, &domain, &fact.content)
             .await?
         {
             let _ = existing;
             return Ok(());
         }
 
-        if let Ok(recent) = self.memory_store.recent_active_facts(&domain, 8).await {
+        if let Ok(recent) = self
+            .memory_store
+            .recent_active_facts(scope, &domain, 8)
+            .await
+        {
             if let Some((_, content)) = recent.iter().max_by(|a, b| {
                 lexical_overlap(&fact.content, &a.1)
                     .partial_cmp(&lexical_overlap(&fact.content, &b.1))
@@ -654,13 +716,11 @@ impl TurnEngine {
             }
         }
 
-        let payload = self
-            .embedding_payload(&fact.content)
-            .await
-            .unwrap_or_else(|_| serde_json::json!({}));
+        let (payload, enqueue_index) = self.embedding_payload_or_skip(&fact.content).await;
 
         PorqueMemoryStore::upsert_memory(
             self.memory_store.as_ref(),
+            scope,
             UpsertMemory {
                 id: None,
                 content: fact.content.clone(),
@@ -677,7 +737,7 @@ impl TurnEngine {
                 source_turn_id: Some(turn.id),
                 state: "stable".into(),
                 qdrant_payload: payload,
-                enqueue_index: true,
+                enqueue_index,
             },
         )
         .await?;
@@ -686,16 +746,15 @@ impl TurnEngine {
 
     async fn persist_distilled_pattern(
         &self,
+        scope: &AgentScope,
         turn: &TurnRecord,
         pattern: &DistilledPattern,
     ) -> Result<(), PorqueError> {
-        let payload = self
-            .embedding_payload(&pattern.content)
-            .await
-            .unwrap_or_else(|_| serde_json::json!({}));
+        let (payload, enqueue_index) = self.embedding_payload_or_skip(&pattern.content).await;
 
         PorqueMemoryStore::upsert_memory(
             self.memory_store.as_ref(),
+            scope,
             UpsertMemory {
                 id: None,
                 content: pattern.content.clone(),
@@ -715,11 +774,18 @@ impl TurnEngine {
                 source_turn_id: Some(turn.id),
                 state: "stable".into(),
                 qdrant_payload: payload,
-                enqueue_index: true,
+                enqueue_index,
             },
         )
         .await?;
         Ok(())
+    }
+
+    async fn embedding_payload_or_skip(&self, text: &str) -> (serde_json::Value, bool) {
+        match self.embedding_payload(text).await {
+            Ok(payload) => (payload, true),
+            Err(_) => (serde_json::json!({}), false),
+        }
     }
 
     async fn embedding_payload(&self, text: &str) -> Result<serde_json::Value, PorqueError> {
@@ -733,10 +799,13 @@ impl TurnEngine {
         }))
     }
 
-    async fn build_harness_prompt_section(&self) -> Result<String, PorqueError> {
+    async fn build_harness_prompt_section(
+        &self,
+        scope: &AgentScope,
+    ) -> Result<String, PorqueError> {
         let pool = self.memory_store.pool();
-        let lessons = crate::consolidation::refine::list_active_lessons(pool, 12).await?;
-        let playbooks = crate::consolidation::refine::list_active_playbooks(pool).await?;
+        let lessons = crate::consolidation::refine::list_active_lessons(pool, scope, 12).await?;
+        let playbooks = crate::consolidation::refine::list_active_playbooks(pool, scope).await?;
         Ok(crate::consolidation::refine::format_harness_prompt_section(
             &lessons, &playbooks, 3_000,
         ))
@@ -745,6 +814,7 @@ impl TurnEngine {
     /// Propose harness refinements from recent session turns (does not apply).
     pub async fn refine_propose(
         &self,
+        scope: &AgentScope,
         session_id: Uuid,
         window: Option<i64>,
     ) -> Result<crate::consolidation::RefineProposal, PorqueError> {
@@ -753,6 +823,7 @@ impl TurnEngine {
             self.memory_store.pool(),
             self.turn_store.clone(),
             &llm,
+            scope,
             session_id,
             window,
         )
@@ -762,30 +833,80 @@ impl TurnEngine {
     /// Apply a pending refine proposal (or the latest pending if `proposal_id` is None).
     pub async fn refine_apply(
         &self,
+        scope: &AgentScope,
         session_id: Uuid,
         proposal_id: Option<Uuid>,
     ) -> Result<crate::consolidation::RefineApplyResult, PorqueError> {
         crate::consolidation::refine::apply_pending(
             self.memory_store.as_ref(),
             self.memory_store.pool(),
+            scope,
             session_id,
             proposal_id,
+            Some(self.embedder.as_ref()),
         )
         .await
     }
 
-    pub async fn refine_undo(&self, session_id: Uuid) -> Result<Option<Uuid>, PorqueError> {
-        crate::consolidation::refine::undo(self.memory_store.pool(), session_id).await
+    pub async fn refine_undo(
+        &self,
+        scope: &AgentScope,
+        session_id: Uuid,
+    ) -> Result<Option<Uuid>, PorqueError> {
+        crate::consolidation::refine::undo(self.memory_store.pool(), scope, session_id).await
     }
 
     pub async fn refine_status(
         &self,
+        scope: &AgentScope,
         session_id: Uuid,
     ) -> Result<crate::consolidation::RefineStatus, PorqueError> {
-        crate::consolidation::refine::status(self.memory_store.pool(), session_id).await
+        crate::consolidation::refine::status(self.memory_store.pool(), scope, session_id).await
     }
 
     fn refine_llm(&self) -> Result<LlmClient, PorqueError> {
         LlmClient::from_config(&self.config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use super::{session_goals_cache_key, session_hint_cache_key, session_profile_cache_key};
+    use crate::scope::{AgentId, AgentScope};
+
+    #[test]
+    fn redis_cache_keys_are_scoped_disjoint_and_lack_double_porque_prefix() {
+        let sid = Uuid::nil();
+        let owner = AgentScope::Owner;
+        let chief = AgentScope::Chief;
+        let bot = AgentScope::Bot(AgentId::new("scout-1").unwrap());
+
+        for scope in [&owner, &chief, &bot] {
+            let hint = session_hint_cache_key(scope, sid);
+            let profile = session_profile_cache_key(scope, sid);
+            let goals = session_goals_cache_key(scope, sid);
+
+            assert!(!hint.starts_with("porque:"));
+            assert!(!profile.starts_with("porque:"));
+            assert!(!goals.starts_with("porque:"));
+            assert!(hint.starts_with(scope.as_db_key().as_ref()));
+            assert!(profile.starts_with(scope.as_db_key().as_ref()));
+            assert!(goals.starts_with(scope.as_db_key().as_ref()));
+        }
+
+        assert_ne!(
+            session_hint_cache_key(&owner, sid),
+            session_hint_cache_key(&chief, sid)
+        );
+        assert_ne!(
+            session_hint_cache_key(&owner, sid),
+            session_hint_cache_key(&bot, sid)
+        );
+        assert_ne!(
+            session_profile_cache_key(&chief, sid),
+            session_profile_cache_key(&bot, sid)
+        );
     }
 }

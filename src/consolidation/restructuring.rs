@@ -2,12 +2,20 @@
 
 use sqlx::PgPool;
 
+use crate::scope::AgentScope;
 use crate::PorqueMemoryError;
 
-pub async fn active_restructuring_domains(pool: &PgPool) -> Result<Vec<String>, PorqueMemoryError> {
+pub async fn active_restructuring_domains(
+    pool: &PgPool,
+    scope: &AgentScope,
+) -> Result<Vec<String>, PorqueMemoryError> {
+    let agent_key = scope.as_db_key();
     let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT domain FROM restructuring_domains WHERE state = 'restructuring'",
+        "SELECT domain FROM restructuring_domains
+         WHERE agent_id = $1 AND state = 'restructuring'
+         ORDER BY domain ASC",
     )
+    .bind(agent_key.as_ref())
     .fetch_all(pool)
     .await?;
     Ok(rows)
@@ -115,34 +123,54 @@ async fn domain_state_label(correction_rate: f64, contradiction_density: f64) ->
     threshold_domain_state(correction_rate, contradiction_density)
 }
 
-pub async fn refresh_domain_metrics(pool: &PgPool) -> Result<(), PorqueMemoryError> {
+pub async fn refresh_domain_metrics(
+    pool: &PgPool,
+    scope: &AgentScope,
+) -> Result<(), PorqueMemoryError> {
+    let agent_key = scope.as_db_key();
     let domains: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT COALESCE(domain, 'general') FROM feedback_signals WHERE created_at > NOW() - INTERVAL '7 days'",
+        "SELECT DISTINCT COALESCE(fs.domain, 'general')
+         FROM feedback_signals fs
+         JOIN turns t ON t.id = fs.turn_id
+         JOIN sessions s ON s.id = t.session_id
+         WHERE s.agent_id = $1
+           AND fs.created_at > NOW() - INTERVAL '7 days'",
     )
+    .bind(agent_key.as_ref())
     .fetch_all(pool)
     .await?;
 
     for domain in domains {
         let correction_rate: f64 = sqlx::query_scalar(
             "SELECT COALESCE(
-                COUNT(*) FILTER (WHERE signal = 'correction')::float /
+                COUNT(*) FILTER (WHERE fs.signal = 'correction')::float /
                 NULLIF(COUNT(*)::float, 0),
-             0)
-             FROM feedback_signals WHERE COALESCE(domain, 'general') = $1
-             AND created_at > NOW() - INTERVAL '7 days'",
+                0
+             )
+             FROM feedback_signals fs
+             JOIN turns t ON t.id = fs.turn_id
+             JOIN sessions s ON s.id = t.session_id
+             WHERE s.agent_id = $1
+               AND COALESCE(fs.domain, 'general') = $2
+               AND fs.created_at > NOW() - INTERVAL '7 days'",
         )
+        .bind(agent_key.as_ref())
         .bind(&domain)
         .fetch_one(pool)
         .await?;
 
         let contradiction_density: f64 = sqlx::query_scalar(
             "SELECT COALESCE(COUNT(*)::float / NULLIF(
-                (SELECT COUNT(*) FROM memories WHERE COALESCE(domain, 'general') = $1)::float, 0),
-             0)
+                (SELECT COUNT(*) FROM memories WHERE agent_id = $1 AND COALESCE(domain, 'general') = $2)::float,
+                0
+             ), 0)
              FROM contradictions c
              JOIN memories m ON m.id = c.memory_a_id
-             WHERE COALESCE(m.domain, 'general') = $1 AND c.state = 'active'",
+             WHERE m.agent_id = $1
+               AND COALESCE(m.domain, 'general') = $2
+               AND c.state = 'active'",
         )
+        .bind(agent_key.as_ref())
         .bind(&domain)
         .fetch_one(pool)
         .await?;
@@ -150,14 +178,17 @@ pub async fn refresh_domain_metrics(pool: &PgPool) -> Result<(), PorqueMemoryErr
         let state = domain_state_label(correction_rate, contradiction_density).await;
 
         sqlx::query(
-            "INSERT INTO restructuring_domains (domain, state, correction_rate, contradiction_density, updated_at)
-             VALUES ($1, $2, $3, $4, NOW())
-             ON CONFLICT (domain) DO UPDATE SET
+            "INSERT INTO restructuring_domains (
+                agent_id, domain, state, correction_rate, contradiction_density, updated_at
+             )
+             VALUES ($1, $2, $3, $4, $5, NOW())
+             ON CONFLICT (agent_id, domain) DO UPDATE SET
                state = EXCLUDED.state,
                correction_rate = EXCLUDED.correction_rate,
                contradiction_density = EXCLUDED.contradiction_density,
                updated_at = NOW()",
         )
+        .bind(agent_key.as_ref())
         .bind(&domain)
         .bind(state)
         .bind(correction_rate)
@@ -168,9 +199,12 @@ pub async fn refresh_domain_metrics(pool: &PgPool) -> Result<(), PorqueMemoryErr
         if state == "restructuring" {
             sqlx::query(
                 "UPDATE memories SET state = 'restructuring', updated_at = NOW()
-                 WHERE COALESCE(domain, 'general') = $1 AND state = 'contested'",
+                 WHERE COALESCE(domain, 'general') = $1
+                   AND agent_id = $2
+                   AND state = 'contested'",
             )
             .bind(&domain)
+            .bind(agent_key.as_ref())
             .execute(pool)
             .await?;
         }

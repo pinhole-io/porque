@@ -34,6 +34,9 @@ pub enum PorqueMemoryError {
 
     #[error("conflict: {0}")]
     Conflict(String),
+
+    #[error(transparent)]
+    InvalidScope(#[from] crate::scope::AgentScopeError),
 }
 
 #[cfg(feature = "server")]

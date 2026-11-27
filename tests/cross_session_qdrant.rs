@@ -13,6 +13,7 @@ use porque::storage::{
     drain_memory_outbox_with_embedder, finalize_memory_qdrant_payload, LocalHotCache,
     MemoryVectorIndex, PorqueMemoryStore, QdrantMemoryIndex, UpsertMemory,
 };
+use porque::{AgentId, AgentScope};
 
 fn required_env(name: &str) -> String {
     std::env::var(name)
@@ -63,34 +64,41 @@ async fn retrieves_a_name_fact_from_a_different_session() {
     let embedder: Arc<dyn PorqueEmbedder + Send + Sync> =
         build_embedder("openai", dims, &base_url, Some(&api_key), &model);
 
+    let owner = AgentScope::Owner;
+    let other_bot = AgentScope::Bot(AgentId::new("isolated-bot").unwrap());
+
     let memory_id = Uuid::new_v4();
     let remembered_name = format!("IntegrationName{}", memory_id.simple());
     let memory_type = MemoryType::Fact;
     let payload = finalize_memory_qdrant_payload(
+        &owner,
         json!({"embedding": vec![0.0_f32; dims]}),
         memory_id,
         &memory_type,
     )
     .expect("build index payload");
     store
-        .upsert_memory(UpsertMemory {
-            id: Some(memory_id),
-            content: format!("The user's name is {remembered_name}."),
-            summary: None,
-            memory_type,
-            valid_from: Some(Utc::now()),
-            valid_until: None,
-            confidence: 1.0,
-            importance: 1.0,
-            applies_when: None,
-            projects: Vec::new(),
-            domain: Some("identity".to_string()),
-            supersedes_id: None,
-            source_turn_id: None,
-            state: "stable".to_string(),
-            qdrant_payload: payload,
-            enqueue_index: true,
-        })
+        .upsert_memory(
+            &owner,
+            UpsertMemory {
+                id: Some(memory_id),
+                content: format!("The user's name is {remembered_name}."),
+                summary: None,
+                memory_type,
+                valid_from: Some(Utc::now()),
+                valid_until: None,
+                confidence: 1.0,
+                importance: 1.0,
+                applies_when: None,
+                projects: Vec::new(),
+                domain: Some("identity".to_string()),
+                supersedes_id: None,
+                source_turn_id: None,
+                state: "stable".to_string(),
+                qdrant_payload: payload,
+                enqueue_index: true,
+            },
+        )
         .await
         .expect("insert name fact");
 
@@ -122,7 +130,13 @@ async fn retrieves_a_name_fact_from_a_different_session() {
         ..RetrieveOpts::default()
     };
     let (retrieved, _) = retriever
-        .retrieve(&query, Uuid::new_v4(), Some(Uuid::new_v4()), opts)
+        .retrieve(
+            &owner,
+            &query,
+            Uuid::new_v4(),
+            Some(Uuid::new_v4()),
+            opts.clone(),
+        )
         .await
         .expect("retrieve from another session");
 
@@ -132,6 +146,24 @@ async fn retrieves_a_name_fact_from_a_different_session() {
             .iter()
             .any(|item| item.memory.id == memory_id),
         "the semantic result did not contain the name fact"
+    );
+
+    let (cross_scope, _) = retriever
+        .retrieve(
+            &other_bot,
+            &query,
+            Uuid::new_v4(),
+            Some(Uuid::new_v4()),
+            opts,
+        )
+        .await
+        .expect("retrieve under disjoint bot scope");
+    assert!(
+        !cross_scope
+            .items
+            .iter()
+            .any(|item| item.memory.id == memory_id),
+        "disjoint bot scope must not retrieve owner memory"
     );
 
     index

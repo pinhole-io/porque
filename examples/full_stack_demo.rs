@@ -26,7 +26,7 @@ use porque::memory::MemoryType;
 use porque::storage::{PorqueMemoryStore, UpsertGoal, UpsertMemory};
 use porque::training::outbox::{drain_training_outbox, load_signal_weights};
 use porque::turn::types::{CreateTurnRequest, SubmitFeedbackRequest};
-use porque::AppState;
+use porque::{AgentScope, AppState};
 
 const SEED_TOKEN: &str = "full_stack_demo_seed";
 const GOAL_STATEMENT: &str = "Understand how Porque full_stack_demo works end to end";
@@ -35,9 +35,13 @@ fn step(n: u32, label: &str) {
     println!("\n=== [{n}] {label} ===");
 }
 
-async fn seed_memory(state: &AppState) -> Result<(Uuid, Uuid), Box<dyn std::error::Error>> {
+async fn seed_memory(
+    state: &AppState,
+    scope: &AgentScope,
+) -> Result<(Uuid, Uuid), Box<dyn std::error::Error>> {
     let fact_id = PorqueMemoryStore::upsert_memory(
         state.memory_store.as_ref(),
+        scope,
         UpsertMemory {
             id: None,
             content: format!(
@@ -63,6 +67,7 @@ async fn seed_memory(state: &AppState) -> Result<(Uuid, Uuid), Box<dyn std::erro
 
     let goal_id = PorqueMemoryStore::upsert_goal(
         state.memory_store.as_ref(),
+        scope,
         UpsertGoal {
             id: None,
             statement: GOAL_STATEMENT.into(),
@@ -80,6 +85,7 @@ async fn seed_memory(state: &AppState) -> Result<(Uuid, Uuid), Box<dyn std::erro
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut checklist: Vec<&str> = Vec::new();
+    let scope = AgentScope::Owner;
 
     step(1, "Build AppState (config, migrations, retrieval wiring)");
     let config = PorqueConfig::from_env()?;
@@ -88,14 +94,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("ready");
 
     step(2, "Seed memory (fact + active goal)");
-    let (fact_id, goal_id) = seed_memory(&state).await?;
+    let (fact_id, goal_id) = seed_memory(&state, &scope).await?;
     checklist.push("memory seed");
     println!("fact={fact_id} goal={goal_id}");
 
     step(3, "Create session");
     let session = state
         .turn_engine
-        .create_session(serde_json::json!({ "demo": "full_stack_demo" }))
+        .create_session(&scope, serde_json::json!({ "demo": "full_stack_demo" }))
         .await?;
     checklist.push("session");
     println!("session_id={}", session.id);
@@ -107,6 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let turn1 = state
         .turn_engine
         .process_turn(
+            &scope,
             session.id,
             CreateTurnRequest {
                 input: format!(
@@ -135,6 +142,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _feedback = state
         .feedback_handler
         .submit(
+            &scope,
             session.id,
             turn1.turn_id,
             SubmitFeedbackRequest {
@@ -173,15 +181,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     step(7, "Create artifact");
     let artifact = state
         .artifact_store
-        .create(CreateArtifactRequest {
-            artifact_type: "notes".into(),
-            title: "Full stack demo notes".into(),
-            content: format!("# Demo\n\nSeed token: {SEED_TOKEN}\n\nGoal: {GOAL_STATEMENT}"),
-            projects: vec!["full_stack_demo".into()],
-            domain: Some("demo".into()),
-            metadata: serde_json::json!({ "turn_id": turn1.turn_id }),
-            supersedes_id: None,
-        })
+        .create(
+            &scope,
+            CreateArtifactRequest {
+                artifact_type: "notes".into(),
+                title: "Full stack demo notes".into(),
+                content: format!("# Demo\n\nSeed token: {SEED_TOKEN}\n\nGoal: {GOAL_STATEMENT}"),
+                projects: vec!["full_stack_demo".into()],
+                domain: Some("demo".into()),
+                metadata: serde_json::json!({ "turn_id": turn1.turn_id }),
+                supersedes_id: None,
+            },
+        )
         .await?;
     checklist.push("artifact");
     println!("artifact_id={} title={}", artifact.id, artifact.title);
@@ -190,6 +201,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let turn2 = state
         .turn_engine
         .process_turn(
+            &scope,
             session.id,
             CreateTurnRequest {
                 input: "What did we just discuss about Porque and the demo goal?".into(),
@@ -219,7 +231,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{nightly}");
 
     step(10, "Apply profile candidate (if pending)");
-    if let Some(candidate) = nightly.get("profile_candidate").and_then(|v| v.as_str()) {
+    let owner_summary = nightly.get("scopes").and_then(|s| s.get("owner"));
+    if let Some(candidate) = owner_summary
+        .and_then(|s| s.get("profile_candidate"))
+        .and_then(|v| v.as_str())
+    {
         if let Ok(candidate_id) = Uuid::parse_str(candidate) {
             let profile_id =
                 apply_profile_candidate(state.memory_store.as_ref(), &state.pool, candidate_id)
@@ -229,7 +245,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             println!("no profile candidate this run");
         }
-    } else if nightly.get("skipped").and_then(|v| v.as_bool()) == Some(true) {
+    } else if owner_summary
+        .and_then(|s| s.get("skipped"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
         println!("consolidation skipped (idempotent window already completed)");
     } else {
         println!("no profile candidate this run");

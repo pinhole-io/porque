@@ -8,19 +8,27 @@ use crate::config::PorqueConfig;
 #[cfg(feature = "server")]
 use crate::llm::LlmClient;
 use crate::memory::{distill_window_patterns_with_fallback, MemoryType};
+use crate::scope::AgentScope;
 use crate::storage::{InsertProfileVersion, PorqueMemoryStore, PostgresMemoryStore, UpsertMemory};
 use crate::PorqueMemoryError;
 
 pub async fn extract_patterns_from_turns(
     store: &PostgresMemoryStore,
     pool: &PgPool,
+    scope: &AgentScope,
     start: chrono::DateTime<chrono::Utc>,
     end: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<Uuid>, PorqueMemoryError> {
+    let agent_key = scope.as_db_key();
     let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT id, input, COALESCE(response, '') FROM turns
-         WHERE created_at >= $1 AND created_at < $2 AND response IS NOT NULL",
+         WHERE agent_id = $1
+           AND created_at >= $2
+           AND created_at < $3
+           AND response IS NOT NULL
+         ORDER BY created_at ASC",
     )
+    .bind(agent_key.as_ref())
     .bind(start)
     .bind(end)
     .fetch_all(pool)
@@ -34,8 +42,6 @@ pub async fn extract_patterns_from_turns(
     let llm = PorqueConfig::from_env()
         .ok()
         .and_then(|cfg| LlmClient::from_config(&cfg).ok());
-    #[cfg(not(feature = "server"))]
-    let llm = None;
 
     let turn_pairs: Vec<(String, String)> = rows
         .iter()
@@ -55,6 +61,7 @@ pub async fn extract_patterns_from_turns(
     for pattern in patterns {
         let id = PorqueMemoryStore::upsert_memory(
             store,
+            scope,
             UpsertMemory {
                 id: None,
                 content: pattern.content,
@@ -83,12 +90,14 @@ pub async fn extract_patterns_from_turns(
 pub async fn propose_profile_candidate(
     store: &PostgresMemoryStore,
     pool: &PgPool,
+    scope: &AgentScope,
     pattern_ids: &[Uuid],
 ) -> Result<Option<Uuid>, PorqueMemoryError> {
     if pattern_ids.is_empty() {
         return Ok(None);
     }
-    let latest = PorqueMemoryStore::fetch_latest_profile(store).await?;
+    let agent_key = scope.as_db_key();
+    let latest = PorqueMemoryStore::fetch_latest_profile(store, scope).await?;
     let next_version = latest.as_ref().map(|p| p.version + 1).unwrap_or(1);
     let mut profile_data = latest
         .map(|p| p.profile_data)
@@ -106,10 +115,11 @@ pub async fn propose_profile_candidate(
 
     let candidate_id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO profile_candidates (id, proposed_version, profile_data, derived_from)
-         VALUES ($1, $2, $3, $4)",
+        "INSERT INTO profile_candidates (id, agent_id, proposed_version, profile_data, derived_from)
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(candidate_id)
+    .bind(agent_key.as_ref())
     .bind(next_version)
     .bind(&profile_data)
     .bind(pattern_ids)
@@ -124,8 +134,9 @@ pub async fn apply_profile_candidate(
     pool: &PgPool,
     candidate_id: Uuid,
 ) -> Result<Uuid, PorqueMemoryError> {
-    let row: (i32, serde_json::Value, Vec<Uuid>) = sqlx::query_as(
-        "SELECT proposed_version, profile_data, derived_from FROM profile_candidates
+    let row: (String, i32, serde_json::Value, Vec<Uuid>) = sqlx::query_as(
+        "SELECT agent_id, proposed_version, profile_data, derived_from
+         FROM profile_candidates
          WHERE id = $1 AND status = 'pending'",
     )
     .bind(candidate_id)
@@ -133,22 +144,29 @@ pub async fn apply_profile_candidate(
     .await?
     .ok_or_else(|| PorqueMemoryError::NotFound(format!("candidate {candidate_id}")))?;
 
+    let scope = AgentScope::from_db_key(&row.0)?;
+    let latest = PorqueMemoryStore::fetch_latest_profile(store, &scope).await?;
+
     let profile_id = PorqueMemoryStore::insert_profile_version(
         store,
+        &scope,
         InsertProfileVersion {
             id: None,
-            version: row.0,
-            profile_data: row.1,
-            derived_from: row.2,
-            supersedes_id: None,
+            version: row.1,
+            profile_data: row.2,
+            derived_from: row.3,
+            supersedes_id: latest.map(|p| p.id),
         },
     )
     .await?;
 
     sqlx::query(
-        "UPDATE profile_candidates SET status = 'applied', applied_at = NOW() WHERE id = $1",
+        "UPDATE profile_candidates
+         SET status = 'applied', applied_at = NOW()
+         WHERE id = $1 AND agent_id = $2",
     )
     .bind(candidate_id)
+    .bind(scope.as_db_key().as_ref())
     .execute(pool)
     .await?;
 

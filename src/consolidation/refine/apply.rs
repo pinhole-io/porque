@@ -5,7 +5,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::artifacts::{ArtifactStore, CreateArtifactRequest};
+use crate::embedder::PorqueEmbedder;
 use crate::memory::{ContextCondition, MemoryType};
+use crate::scope::AgentScope;
 use crate::storage::{InsertProfileVersion, PorqueMemoryStore, PostgresMemoryStore, UpsertMemory};
 use crate::PorqueError;
 
@@ -15,15 +17,49 @@ use super::delta::{
 use super::propose::{get_proposal, latest_pending};
 use super::snapshot::{insert_snapshot, latest_snapshot, undo_latest, SnapshotBundle};
 
-pub async fn status(pool: &PgPool, session_id: Uuid) -> Result<RefineStatus, PorqueError> {
-    let pending = latest_pending(pool, session_id).await?;
-    let snap = latest_snapshot(pool, session_id).await?;
+async fn verify_session_scope(
+    pool: &PgPool,
+    scope: &AgentScope,
+    session_id: Uuid,
+) -> Result<(), PorqueError> {
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT agent_id FROM sessions WHERE id = $1")
+            .bind(session_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(super::mem_err)?;
+    match existing {
+        Some(agent_id) if agent_id == scope.as_db_key().as_ref() => Ok(()),
+        Some(other) => Err(PorqueError::Memory(crate::PorqueMemoryError::Conflict(
+            format!(
+                "session {session_id} belongs to agent '{other}', not '{}'",
+                scope.as_db_key()
+            ),
+        ))),
+        None => Err(PorqueError::Memory(
+            crate::PorqueMemoryError::SessionNotFound(session_id),
+        )),
+    }
+}
+
+pub async fn status(
+    pool: &PgPool,
+    scope: &AgentScope,
+    session_id: Uuid,
+) -> Result<RefineStatus, PorqueError> {
+    verify_session_scope(pool, scope, session_id).await?;
+    let agent_key = scope.as_db_key();
+    let pending = latest_pending(pool, scope, session_id).await?;
+    let snap = latest_snapshot(pool, scope, session_id).await?;
     let harness_lesson_count: (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM memories
-         WHERE domain = $1 AND memory_type = 'pattern'
+         WHERE agent_id = $1
+           AND domain = $2
+           AND memory_type = 'pattern'
            AND (valid_until IS NULL OR valid_until > NOW())
            AND state = 'stable'",
     )
+    .bind(agent_key.as_ref())
     .bind(HARNESS_DOMAIN)
     .fetch_one(pool)
     .await
@@ -31,8 +67,11 @@ pub async fn status(pool: &PgPool, session_id: Uuid) -> Result<RefineStatus, Por
 
     let harness_playbook_count: (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM artifacts
-         WHERE artifact_type = 'harness_playbook' AND domain = $1",
+         WHERE agent_id = $1
+           AND artifact_type = 'harness_playbook'
+           AND domain = $2",
     )
+    .bind(agent_key.as_ref())
     .bind(HARNESS_DOMAIN)
     .fetch_one(pool)
     .await
@@ -51,16 +90,23 @@ pub async fn status(pool: &PgPool, session_id: Uuid) -> Result<RefineStatus, Por
 pub async fn apply_pending(
     store: &PostgresMemoryStore,
     pool: &PgPool,
+    scope: &AgentScope,
     session_id: Uuid,
     proposal_id: Option<Uuid>,
+    embedder: Option<&dyn PorqueEmbedder>,
 ) -> Result<RefineApplyResult, PorqueError> {
+    verify_session_scope(pool, scope, session_id).await?;
+    let agent_key = scope.as_db_key();
+
     let proposal = match proposal_id {
-        Some(id) => get_proposal(pool, id).await?,
-        None => latest_pending(pool, session_id).await?.ok_or_else(|| {
-            PorqueError::Memory(crate::PorqueMemoryError::NotFound(
-                "no pending refine proposal".into(),
-            ))
-        })?,
+        Some(id) => get_proposal(pool, scope, id).await?,
+        None => latest_pending(pool, scope, session_id)
+            .await?
+            .ok_or_else(|| {
+                PorqueError::Memory(crate::PorqueMemoryError::NotFound(
+                    "no pending refine proposal".into(),
+                ))
+            })?,
     };
 
     if proposal.session_id != session_id {
@@ -79,7 +125,7 @@ pub async fn apply_pending(
         .validate()
         .map_err(|e| PorqueError::Memory(crate::PorqueMemoryError::InvalidState(e)))?;
 
-    let profile_before = PorqueMemoryStore::fetch_latest_profile(store)
+    let profile_before = PorqueMemoryStore::fetch_latest_profile(store, scope)
         .await?
         .map(|p| p.version);
 
@@ -100,11 +146,14 @@ pub async fn apply_pending(
                 importance,
             } => {
                 let slug = id.clone().unwrap_or_else(|| slug_from_text(text));
-                if let Some(existing) = find_lesson_by_slug(pool, &slug).await? {
+                if let Some(existing) = find_lesson_by_slug(pool, scope, &slug).await? {
                     sqlx::query(
-                        "UPDATE memories SET valid_until = NOW(), updated_at = NOW() WHERE id = $1",
+                        "UPDATE memories
+                         SET valid_until = NOW(), updated_at = NOW()
+                         WHERE id = $1 AND agent_id = $2",
                     )
                     .bind(existing)
+                    .bind(agent_key.as_ref())
                     .execute(pool)
                     .await
                     .map_err(super::mem_err)?;
@@ -116,8 +165,11 @@ pub async fn apply_pending(
                     domains: vec![HARNESS_DOMAIN.into()],
                     preference_group: Some(HARNESS_PREFERENCE_GROUP.into()),
                 };
+                let (qdrant_payload, enqueue_index) =
+                    build_lesson_index_payload(&slug, evidence_turn_ids, text, embedder).await;
                 let mid = PorqueMemoryStore::upsert_memory(
                     store,
+                    scope,
                     UpsertMemory {
                         id: None,
                         content: text.clone(),
@@ -133,12 +185,8 @@ pub async fn apply_pending(
                         supersedes_id: None,
                         source_turn_id: None,
                         state: "stable".into(),
-                        qdrant_payload: serde_json::json!({
-                            "harness_lesson_id": slug,
-                            "evidence_turn_ids": evidence_turn_ids,
-                            "source": "harness_refine",
-                        }),
-                        enqueue_index: true,
+                        qdrant_payload,
+                        enqueue_index,
                     },
                 )
                 .await?;
@@ -146,13 +194,14 @@ pub async fn apply_pending(
                 lesson_ids_by_slug.push((slug, mid));
             }
             HarnessOp::DeleteLesson { id } => {
-                if let Some(existing) = find_lesson_by_slug(pool, id).await? {
+                if let Some(existing) = find_lesson_by_slug(pool, scope, id).await? {
                     sqlx::query(
                         "UPDATE memories
                          SET state = 'contested', valid_until = NOW(), updated_at = NOW()
-                         WHERE id = $1",
+                         WHERE id = $1 AND agent_id = $2",
                     )
                     .bind(existing)
+                    .bind(agent_key.as_ref())
                     .execute(pool)
                     .await
                     .map_err(super::mem_err)?;
@@ -163,7 +212,7 @@ pub async fn apply_pending(
             | HarnessOp::UpdateSkill { .. }
             | HarnessOp::CreateRule { .. }
             | HarnessOp::UpdateRule { .. } => {
-                let art = write_disk_artifact(&artifacts, op).await?;
+                let art = write_disk_artifact(&artifacts, scope, op).await?;
                 artifact_ids.push(art);
                 disk_ops.push(op.clone());
             }
@@ -172,17 +221,8 @@ pub async fn apply_pending(
                 when_to_use,
                 prompt_template,
             } => {
-                if let Some(prev) = find_playbook_artifact(pool, name).await? {
-                    sqlx::query("DELETE FROM artifact_contents WHERE artifact_id = $1")
-                        .bind(prev)
-                        .execute(pool)
-                        .await
-                        .map_err(super::mem_err)?;
-                    sqlx::query("DELETE FROM artifacts WHERE id = $1")
-                        .bind(prev)
-                        .execute(pool)
-                        .await
-                        .map_err(super::mem_err)?;
+                if let Some(prev) = find_playbook_artifact(pool, scope, name).await? {
+                    delete_scoped_artifact(pool, scope, prev).await?;
                 }
                 let content = serde_json::json!({
                     "name": name,
@@ -191,34 +231,28 @@ pub async fn apply_pending(
                 })
                 .to_string();
                 let rec = artifacts
-                    .create(CreateArtifactRequest {
-                        artifact_type: "harness_playbook".into(),
-                        title: format!("Playbook: {name}"),
-                        content,
-                        projects: vec![],
-                        domain: Some(HARNESS_DOMAIN.into()),
-                        metadata: serde_json::json!({
-                            "playbook_name": name,
-                            "source": "harness_refine",
-                        }),
-                        supersedes_id: None,
-                    })
+                    .create(
+                        scope,
+                        CreateArtifactRequest {
+                            artifact_type: "harness_playbook".into(),
+                            title: format!("Playbook: {name}"),
+                            content,
+                            projects: vec![],
+                            domain: Some(HARNESS_DOMAIN.into()),
+                            metadata: serde_json::json!({
+                                "playbook_name": name,
+                                "source": "harness_refine",
+                            }),
+                            supersedes_id: None,
+                        },
+                    )
                     .await?;
                 artifact_ids.push(rec.id);
                 disk_ops.push(op.clone());
             }
             HarnessOp::DeletePlaybook { name } => {
-                if let Some(prev) = find_playbook_artifact(pool, name).await? {
-                    sqlx::query("DELETE FROM artifact_contents WHERE artifact_id = $1")
-                        .bind(prev)
-                        .execute(pool)
-                        .await
-                        .map_err(super::mem_err)?;
-                    sqlx::query("DELETE FROM artifacts WHERE id = $1")
-                        .bind(prev)
-                        .execute(pool)
-                        .await
-                        .map_err(super::mem_err)?;
+                if let Some(prev) = find_playbook_artifact(pool, scope, name).await? {
+                    delete_scoped_artifact(pool, scope, prev).await?;
                     artifact_ids.push(prev);
                 }
                 disk_ops.push(op.clone());
@@ -231,7 +265,7 @@ pub async fn apply_pending(
 
     let mut profile_after = profile_before;
     if !profile_notes.is_empty() {
-        let latest = PorqueMemoryStore::fetch_latest_profile(store).await?;
+        let latest = PorqueMemoryStore::fetch_latest_profile(store, scope).await?;
         let next_version = latest.as_ref().map(|p| p.version + 1).unwrap_or(1);
         let mut profile_data = latest
             .as_ref()
@@ -258,6 +292,7 @@ pub async fn apply_pending(
         }
         PorqueMemoryStore::insert_profile_version(
             store,
+            scope,
             InsertProfileVersion {
                 id: None,
                 version: next_version,
@@ -272,6 +307,7 @@ pub async fn apply_pending(
 
     let snap = insert_snapshot(
         pool,
+        scope,
         session_id,
         Some(proposal.id),
         &memory_ids,
@@ -305,12 +341,73 @@ pub async fn apply_pending(
     })
 }
 
-pub async fn undo(pool: &PgPool, session_id: Uuid) -> Result<Option<Uuid>, PorqueError> {
-    Ok(undo_latest(pool, session_id).await?.map(|s| s.id))
+pub(crate) async fn build_lesson_index_payload(
+    slug: &str,
+    evidence_turn_ids: &[Uuid],
+    text: &str,
+    embedder: Option<&dyn PorqueEmbedder>,
+) -> (serde_json::Value, bool) {
+    let mut payload = serde_json::json!({
+        "harness_lesson_id": slug,
+        "evidence_turn_ids": evidence_turn_ids,
+        "source": "harness_refine",
+    });
+    let Some(embedder) = embedder else {
+        return (payload, false);
+    };
+    match embedder.embed(text).await {
+        Ok(vector) if !vector.is_empty() => {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "embedding".into(),
+                    serde_json::json!(vector.into_iter().map(f64::from).collect::<Vec<_>>()),
+                );
+            }
+            (payload, true)
+        }
+        _ => (payload, false),
+    }
+}
+
+async fn delete_scoped_artifact(
+    pool: &PgPool,
+    scope: &AgentScope,
+    artifact_id: Uuid,
+) -> Result<(), PorqueError> {
+    let agent_key = scope.as_db_key();
+    sqlx::query(
+        "DELETE FROM artifact_contents
+         USING artifacts
+         WHERE artifact_contents.artifact_id = $1
+           AND artifacts.id = artifact_contents.artifact_id
+           AND artifacts.agent_id = $2",
+    )
+    .bind(artifact_id)
+    .bind(agent_key.as_ref())
+    .execute(pool)
+    .await
+    .map_err(super::mem_err)?;
+    sqlx::query("DELETE FROM artifacts WHERE id = $1 AND agent_id = $2")
+        .bind(artifact_id)
+        .bind(agent_key.as_ref())
+        .execute(pool)
+        .await
+        .map_err(super::mem_err)?;
+    Ok(())
+}
+
+pub async fn undo(
+    pool: &PgPool,
+    scope: &AgentScope,
+    session_id: Uuid,
+) -> Result<Option<Uuid>, PorqueError> {
+    verify_session_scope(pool, scope, session_id).await?;
+    Ok(undo_latest(pool, scope, session_id).await?.map(|s| s.id))
 }
 
 async fn write_disk_artifact(
     artifacts: &ArtifactStore,
+    scope: &AgentScope,
     op: &HarnessOp,
 ) -> Result<Uuid, PorqueError> {
     let (artifact_type, title, content, meta) = match op {
@@ -402,27 +499,38 @@ async fn write_disk_artifact(
     };
 
     let rec = artifacts
-        .create(CreateArtifactRequest {
-            artifact_type: artifact_type.into(),
-            title,
-            content,
-            projects: vec![],
-            domain: Some(HARNESS_DOMAIN.into()),
-            metadata: meta,
-            supersedes_id: None,
-        })
+        .create(
+            scope,
+            CreateArtifactRequest {
+                artifact_type: artifact_type.into(),
+                title,
+                content,
+                projects: vec![],
+                domain: Some(HARNESS_DOMAIN.into()),
+                metadata: meta,
+                supersedes_id: None,
+            },
+        )
         .await?;
     Ok(rec.id)
 }
 
-async fn find_lesson_by_slug(pool: &PgPool, slug: &str) -> Result<Option<Uuid>, PorqueError> {
+async fn find_lesson_by_slug(
+    pool: &PgPool,
+    scope: &AgentScope,
+    slug: &str,
+) -> Result<Option<Uuid>, PorqueError> {
+    let agent_key = scope.as_db_key();
     let summary = format!("harness lesson:{slug}");
     let row: Option<(Uuid,)> = sqlx::query_as(
         "SELECT id FROM memories
-         WHERE domain = $1 AND summary = $2
+         WHERE agent_id = $1
+           AND domain = $2
+           AND summary = $3
            AND (valid_until IS NULL OR valid_until > NOW())
          ORDER BY created_at DESC LIMIT 1",
     )
+    .bind(agent_key.as_ref())
     .bind(HARNESS_DOMAIN)
     .bind(summary)
     .fetch_optional(pool)
@@ -431,14 +539,21 @@ async fn find_lesson_by_slug(pool: &PgPool, slug: &str) -> Result<Option<Uuid>, 
     Ok(row.map(|r| r.0))
 }
 
-async fn find_playbook_artifact(pool: &PgPool, name: &str) -> Result<Option<Uuid>, PorqueError> {
+async fn find_playbook_artifact(
+    pool: &PgPool,
+    scope: &AgentScope,
+    name: &str,
+) -> Result<Option<Uuid>, PorqueError> {
+    let agent_key = scope.as_db_key();
     let row: Option<(Uuid,)> = sqlx::query_as(
         "SELECT id FROM artifacts
-         WHERE artifact_type = 'harness_playbook'
-           AND domain = $1
-           AND metadata->>'playbook_name' = $2
+         WHERE agent_id = $1
+           AND artifact_type = 'harness_playbook'
+           AND domain = $2
+           AND metadata->>'playbook_name' = $3
          ORDER BY created_at DESC LIMIT 1",
     )
+    .bind(agent_key.as_ref())
     .bind(HARNESS_DOMAIN)
     .bind(name)
     .fetch_optional(pool)
@@ -465,19 +580,24 @@ fn slug_from_text(text: &str) -> String {
     s.trim_matches('-').to_string()
 }
 
-/// Active harness lessons for prompt injection (newest first, budgeted).
+/// Active harness lessons for `scope` prompt injection (newest/highest-importance first, budgeted).
 pub async fn list_active_lessons(
     pool: &PgPool,
+    scope: &AgentScope,
     max: usize,
 ) -> Result<Vec<(String, String)>, PorqueError> {
+    let agent_key = scope.as_db_key();
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT COALESCE(summary, ''), content FROM memories
-         WHERE domain = $1 AND memory_type = 'pattern'
+         WHERE agent_id = $1
+           AND domain = $2
+           AND memory_type = 'pattern'
            AND state = 'stable'
            AND (valid_until IS NULL OR valid_until > NOW())
          ORDER BY importance DESC, created_at DESC
-         LIMIT $2",
+         LIMIT $3",
     )
+    .bind(agent_key.as_ref())
     .bind(HARNESS_DOMAIN)
     .bind(max as i64)
     .fetch_all(pool)
@@ -486,16 +606,21 @@ pub async fn list_active_lessons(
     Ok(rows)
 }
 
-/// Active playbooks for prompt / spawn injection.
+/// Active playbooks for `scope` prompt / spawn injection.
 pub async fn list_active_playbooks(
     pool: &PgPool,
+    scope: &AgentScope,
 ) -> Result<Vec<(String, String, String)>, PorqueError> {
+    let agent_key = scope.as_db_key();
     let rows: Vec<(String,)> = sqlx::query_as(
         "SELECT c.content FROM artifacts a
          JOIN artifact_contents c ON c.artifact_id = a.id
-         WHERE a.artifact_type = 'harness_playbook' AND a.domain = $1
+         WHERE a.agent_id = $1
+           AND a.artifact_type = 'harness_playbook'
+           AND a.domain = $2
          ORDER BY a.created_at DESC",
     )
+    .bind(agent_key.as_ref())
     .bind(HARNESS_DOMAIN)
     .fetch_all(pool)
     .await
@@ -570,7 +695,25 @@ pub fn format_harness_prompt_section(
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
+
+    use crate::scope::AgentId;
+    use crate::storage::finalize_memory_qdrant_payload;
+
     use super::*;
+
+    struct StubEmbedder;
+
+    #[async_trait]
+    impl PorqueEmbedder for StubEmbedder {
+        fn vector_dimensions(&self) -> usize {
+            3
+        }
+
+        async fn embed(&self, _text: &str) -> Result<Vec<f32>, crate::PorqueMemoryError> {
+            Ok(vec![0.1, 0.2, 0.3])
+        }
+    }
 
     #[test]
     fn formats_budgeted_section() {
@@ -583,5 +726,27 @@ mod tests {
     #[test]
     fn empty_section_when_no_data() {
         assert!(format_harness_prompt_section(&[], &[], 100).is_empty());
+    }
+
+    #[tokio::test]
+    async fn lesson_payload_disables_index_without_embedder_and_finalizes_with_embedder() {
+        let (no_emb_payload, enqueue) =
+            build_lesson_index_payload("slug-a", &[], "Prefer cargo test", None).await;
+        assert!(!enqueue);
+        assert!(no_emb_payload.get("embedding").is_none());
+
+        let (emb_payload, enqueue_with) =
+            build_lesson_index_payload("slug-a", &[], "Prefer cargo test", Some(&StubEmbedder))
+                .await;
+        assert!(enqueue_with);
+        let scope = AgentScope::Bot(AgentId::new("coder").unwrap());
+        let finalized = finalize_memory_qdrant_payload(
+            &scope,
+            emb_payload,
+            Uuid::new_v4(),
+            &MemoryType::Pattern,
+        )
+        .expect("finalizes cleanly");
+        assert_eq!(finalized["agent_id"], serde_json::json!("bot:coder"));
     }
 }

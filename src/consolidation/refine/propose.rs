@@ -3,11 +3,13 @@
 use std::sync::Arc;
 
 use chrono::Utc;
+use serde::Deserialize;
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::llm::LlmClient;
+use crate::scope::AgentScope;
 use crate::storage::TurnStore;
 use crate::turn::types::TurnRecord;
 use crate::PorqueError;
@@ -135,7 +137,6 @@ pub fn parse_delta_json(raw: &str) -> Result<HarnessDelta, PorqueError> {
 fn parse_op(item: &Value) -> Option<super::delta::HarnessOp> {
     use super::delta::HarnessOp;
 
-    // Externally tagged: {"upsert_lesson": {...}}
     if let Some(obj) = item.as_object() {
         if obj.len() == 1 {
             let (key, body) = obj.iter().next()?;
@@ -211,7 +212,6 @@ fn parse_op(item: &Value) -> Option<super::delta::HarnessOp> {
                 _ => None,
             };
         }
-        // Internally tagged fallback via serde on HarnessOp if we add tag later — skip
     }
     None
 }
@@ -251,18 +251,17 @@ struct PlaybookBody {
     prompt_template: String,
 }
 
-use serde::Deserialize;
-
 pub async fn load_window(
     turn_store: &dyn TurnStore,
+    scope: &AgentScope,
     session_id: Uuid,
     window: i64,
 ) -> Result<Vec<TurnRecord>, PorqueError> {
     let mut turns = turn_store
-        .list_recent_turns(session_id, window)
+        .list_recent_turns(scope, session_id, window)
         .await
         .map_err(super::mem_err)?;
-    turns.reverse(); // oldest → newest
+    turns.reverse(); // oldest -> newest
     Ok(turns)
 }
 
@@ -270,11 +269,12 @@ pub async fn propose(
     pool: &PgPool,
     turn_store: Arc<dyn TurnStore>,
     llm: &LlmClient,
+    scope: &AgentScope,
     session_id: Uuid,
     window: Option<i64>,
 ) -> Result<RefineProposal, PorqueError> {
     let window = clamp_window(window);
-    let turns = load_window(turn_store.as_ref(), session_id, window).await?;
+    let turns = load_window(turn_store.as_ref(), scope, session_id, window).await?;
     if turns.is_empty() {
         return Err(PorqueError::Llm(
             "no turns available to refine; complete at least one turn first".into(),
@@ -327,7 +327,11 @@ pub async fn propose(
     })
 }
 
-pub async fn get_proposal(pool: &PgPool, proposal_id: Uuid) -> Result<RefineProposal, PorqueError> {
+pub async fn get_proposal(
+    pool: &PgPool,
+    scope: &AgentScope,
+    proposal_id: Uuid,
+) -> Result<RefineProposal, PorqueError> {
     #[derive(sqlx::FromRow)]
     struct Row {
         id: Uuid,
@@ -339,12 +343,16 @@ pub async fn get_proposal(pool: &PgPool, proposal_id: Uuid) -> Result<RefineProp
         created_at: chrono::DateTime<Utc>,
         applied_at: Option<chrono::DateTime<Utc>>,
     }
+    let agent_key = scope.as_db_key();
     let row: Row = sqlx::query_as(
-        "SELECT id, session_id, status, delta, trajectory_summary, window_turn_ids,
-                created_at, applied_at
-         FROM harness_refine_proposals WHERE id = $1",
+        "SELECT p.id, p.session_id, p.status, p.delta, p.trajectory_summary,
+                p.window_turn_ids, p.created_at, p.applied_at
+         FROM harness_refine_proposals p
+         JOIN sessions s ON s.id = p.session_id
+         WHERE p.id = $1 AND s.agent_id = $2",
     )
     .bind(proposal_id)
+    .bind(agent_key.as_ref())
     .fetch_optional(pool)
     .await
     .map_err(super::mem_err)?
@@ -370,19 +378,23 @@ pub async fn get_proposal(pool: &PgPool, proposal_id: Uuid) -> Result<RefineProp
 
 pub async fn latest_pending(
     pool: &PgPool,
+    scope: &AgentScope,
     session_id: Uuid,
 ) -> Result<Option<RefineProposal>, PorqueError> {
+    let agent_key = scope.as_db_key();
     let id: Option<(Uuid,)> = sqlx::query_as(
-        "SELECT id FROM harness_refine_proposals
-         WHERE session_id = $1 AND status = 'pending'
-         ORDER BY created_at DESC LIMIT 1",
+        "SELECT p.id FROM harness_refine_proposals p
+         JOIN sessions s ON s.id = p.session_id
+         WHERE p.session_id = $1 AND s.agent_id = $2 AND p.status = 'pending'
+         ORDER BY p.created_at DESC LIMIT 1",
     )
     .bind(session_id)
+    .bind(agent_key.as_ref())
     .fetch_optional(pool)
     .await
     .map_err(super::mem_err)?;
     match id {
-        Some((id,)) => Ok(Some(get_proposal(pool, id).await?)),
+        Some((id,)) => Ok(Some(get_proposal(pool, scope, id).await?)),
         None => Ok(None),
     }
 }

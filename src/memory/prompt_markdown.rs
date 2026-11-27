@@ -307,8 +307,10 @@ mod tests {
             }],
             degraded: RetrievalDegraded::None,
         };
-        let mut cfg = RetrievalMarkdownConfig::default();
-        cfg.include_goals = false;
+        let cfg = RetrievalMarkdownConfig {
+            include_goals: false,
+            ..Default::default()
+        };
         let md = format_retrieval_output_markdown(&out, &cfg);
         assert!(!md.contains("### Active goals"));
         assert!(!md.contains("hidden goal"));
@@ -330,8 +332,10 @@ mod tests {
             active_goals: vec![],
             degraded: RetrievalDegraded::None,
         };
-        let mut cfg = RetrievalMarkdownConfig::default();
-        cfg.include_profile = false;
+        let cfg = RetrievalMarkdownConfig {
+            include_profile: false,
+            ..Default::default()
+        };
         let md = format_retrieval_output_markdown(&out, &cfg);
         assert!(!md.contains("### User profile"));
         assert!(!md.contains("secret"));

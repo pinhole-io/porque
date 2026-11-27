@@ -63,7 +63,7 @@ fn main() {
     let mut logs = Vec::new();
     let trimmed = apply_active_contradiction_resolution(
         vec![sm_hi.clone(), sm_lo.clone()],
-        &[c.clone()],
+        std::slice::from_ref(&c),
         Uuid::new_v4(),
         None,
         &mut logs,

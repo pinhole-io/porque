@@ -11,6 +11,7 @@ pub mod error;
 pub mod memory;
 pub mod persona;
 pub mod profile;
+pub mod scope;
 pub mod storage;
 pub mod training;
 
@@ -31,6 +32,7 @@ pub mod turn;
 pub mod scenario_harness;
 
 pub use error::PorqueMemoryError;
+pub use scope::{AgentId, AgentScope, AgentScopeError};
 
 #[cfg(feature = "server")]
 pub use error::PorqueError;

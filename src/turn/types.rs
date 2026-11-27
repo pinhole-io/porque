@@ -50,6 +50,7 @@ pub struct ModeResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub id: Uuid,
+    pub agent_id: String,
     pub created_at: DateTime<Utc>,
     pub metadata: serde_json::Value,
 }
@@ -57,6 +58,7 @@ pub struct SessionRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnRecord {
     pub id: Uuid,
+    pub agent_id: String,
     pub session_id: Uuid,
     pub turn_number: i32,
     pub input: String,
