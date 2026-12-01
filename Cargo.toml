@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Porque personal intelligence: memory, turns, retrieval, consolidation"
 license = "MIT"
-rust-version = "1.75.0"
+rust-version = "1.100"
 
 [features]
 default = ["qdrant", "server"]
@@ -13,7 +13,6 @@ server = [
     "dep:axum",
     "dep:superglue",
     "dep:reqwest",
-    "dep:secrecy",
     "dep:tower-http",
     "dep:tracing-subscriber",
 ]
@@ -78,7 +77,6 @@ reqwest = { version = "0.13", optional = true, default-features = false, feature
     "json",
     "rustls",
 ] }
-secrecy = { version = "0.8", optional = true, features = ["alloc", "serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -107,3 +105,5 @@ wiremock = "0.6"
 [lib]
 name = "porque"
 path = "src/lib.rs"
+
+[lints]
