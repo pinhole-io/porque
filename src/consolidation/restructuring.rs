@@ -21,6 +21,33 @@ pub async fn active_restructuring_domains(
     Ok(rows)
 }
 
+/// Weight of one signal in the domain friction rate.
+///
+/// Approvals and other signals weigh `0` and still count in the denominator.
+#[must_use]
+pub fn signal_friction_weight(signal: &str) -> f64 {
+    match signal {
+        "correction" => 1.0,
+        "command_denied" => 0.8,
+        "message_ignored" => 0.5,
+        "turn_cancelled" => 0.4,
+        _ => 0.0,
+    }
+}
+
+/// Mean weighted friction in `[0, 1]`.
+#[must_use]
+pub fn friction_rate(signals: &[(String, f64)]) -> f64 {
+    if signals.is_empty() {
+        return 0.0;
+    }
+    let weighted: f64 = signals
+        .iter()
+        .map(|(signal, severity)| signal_friction_weight(signal) * severity.clamp(0.0, 1.0))
+        .sum();
+    (weighted / signals.len() as f64).clamp(0.0, 1.0)
+}
+
 fn threshold_domain_state(correction_rate: f64, contradiction_density: f64) -> &'static str {
     if correction_rate > 0.25 || contradiction_density > 0.15 {
         "restructuring"
@@ -131,8 +158,7 @@ pub async fn refresh_domain_metrics(
     let domains: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT COALESCE(fs.domain, 'general')
          FROM feedback_signals fs
-         JOIN turns t ON t.id = fs.turn_id
-         JOIN sessions s ON s.id = t.session_id
+         JOIN sessions s ON s.id = fs.session_id
          WHERE s.agent_id = $1
            AND fs.created_at > NOW() - INTERVAL '7 days'",
     )
@@ -141,23 +167,19 @@ pub async fn refresh_domain_metrics(
     .await?;
 
     for domain in domains {
-        let correction_rate: f64 = sqlx::query_scalar(
-            "SELECT COALESCE(
-                COUNT(*) FILTER (WHERE fs.signal = 'correction')::float /
-                NULLIF(COUNT(*)::float, 0),
-                0
-             )
+        let rows: Vec<(String, f64)> = sqlx::query_as(
+            "SELECT fs.signal, fs.severity
              FROM feedback_signals fs
-             JOIN turns t ON t.id = fs.turn_id
-             JOIN sessions s ON s.id = t.session_id
+             JOIN sessions s ON s.id = fs.session_id
              WHERE s.agent_id = $1
                AND COALESCE(fs.domain, 'general') = $2
                AND fs.created_at > NOW() - INTERVAL '7 days'",
         )
         .bind(agent_key.as_ref())
         .bind(&domain)
-        .fetch_one(pool)
+        .fetch_all(pool)
         .await?;
+        let correction_rate = friction_rate(&rows);
 
         let contradiction_density: f64 = sqlx::query_scalar(
             "SELECT COALESCE(COUNT(*)::float / NULLIF(
@@ -227,6 +249,18 @@ mod tests {
         assert!(!in_gray_band(0.2, 0.0));
         assert!(in_gray_band(0.10, 0.0));
         assert!(in_gray_band(0.0, 0.15));
+    }
+
+    #[test]
+    fn friction_rate_weights_negative_signals() {
+        let rows = vec![
+            ("correction".into(), 1.0),
+            ("command_approved".into(), 1.0),
+            ("message_ignored".into(), 1.0),
+        ];
+        let rate = friction_rate(&rows);
+        assert!((rate - (1.0 + 0.0 + 0.5) / 3.0).abs() < 1e-9);
+        assert_eq!(friction_rate(&[]), 0.0);
     }
 
     #[cfg(feature = "server")]

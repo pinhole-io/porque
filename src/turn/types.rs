@@ -89,11 +89,15 @@ pub struct TurnResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeedbackRecord {
     pub id: Uuid,
-    pub turn_id: Uuid,
+    pub session_id: Uuid,
+    pub turn_id: Option<Uuid>,
     pub source: String,
     pub target: String,
     pub signal: String,
+    pub category: Option<String>,
+    pub detected_by: String,
     pub confidence: f64,
+    pub severity: f64,
     pub domain: Option<String>,
     pub payload: serde_json::Value,
     pub created_at: DateTime<Utc>,

@@ -326,6 +326,8 @@ pub fn sort_goals_by_query_order(mut goals: Vec<GoalRecord>, order: &[Uuid]) -> 
 pub enum PathwayOutcome {
     Retrieved,
     RetrievedCorrected,
+    /// The user did not use the retrieved memory (ignore or cancel).
+    RetrievedUnused,
     Ignored,
     MissedButNeeded,
 }

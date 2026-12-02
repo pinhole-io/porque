@@ -578,6 +578,17 @@ impl PorqueMemoryStore for PostgresMemoryStore {
                 .execute(&self.pool)
                 .await?;
             }
+            PathwayOutcome::RetrievedUnused => {
+                sqlx::query(
+                    r#"UPDATE memories
+                         SET importance = GREATEST(0.05, importance * 0.90), updated_at = NOW()
+                         WHERE id = $1 AND agent_id = $2"#,
+                )
+                .bind(memory_id)
+                .bind(agent_key.as_ref())
+                .execute(&self.pool)
+                .await?;
+            }
             PathwayOutcome::MissedButNeeded => {
                 if let Some(qid) = query_correlation_id {
                     let entry = RetrievalLogEntry {

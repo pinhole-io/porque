@@ -18,6 +18,7 @@ use crate::consolidation::pattern_extract::apply_profile_candidate;
 use crate::consolidation::{run_job, ConsolidationJob};
 use crate::scope::AgentScope;
 use crate::turn::types::{CreateTurnRequest, SubmitFeedbackRequest};
+use crate::turn::RecordSignalRequest;
 use crate::PorqueError;
 
 #[derive(Serialize)]
@@ -75,6 +76,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/v1/sessions/{session_id}/turns/{turn_id}/feedback",
             post(submit_feedback),
         )
+        .route("/v1/sessions/{session_id}/signals", post(record_signal))
         .route(
             "/v1/sessions/{session_id}/refine",
             post(refine_propose).get(refine_status),
@@ -183,6 +185,23 @@ async fn submit_feedback(
             .feedback_handler
             .submit(&scope, session_id, turn_id, body)
             .await?,
+    ))
+}
+
+async fn record_signal(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<Uuid>,
+    Query(query): Query<ScopeQuery>,
+    Json(body): Json<RecordSignalRequest>,
+) -> Result<Json<crate::turn::FeedbackRecord>, AppError> {
+    let scope = resolve_scope(query.agent_id.as_deref())?;
+    if body.session_id != session_id {
+        return Err(AppError(PorqueError::Memory(
+            crate::PorqueMemoryError::Conflict("signal session_id does not match the path".into()),
+        )));
+    }
+    Ok(Json(
+        state.feedback_handler.record_signal(&scope, body).await?,
     ))
 }
 
@@ -320,7 +339,8 @@ impl IntoResponse for AppError {
                 | crate::PorqueMemoryError::TurnNotFound(_)
                 | crate::PorqueMemoryError::ArtifactNotFound(_)
                 | crate::PorqueMemoryError::NotFound(_) => StatusCode::NOT_FOUND,
-                crate::PorqueMemoryError::InvalidScope(_) => StatusCode::BAD_REQUEST,
+                crate::PorqueMemoryError::InvalidScope(_)
+                | crate::PorqueMemoryError::InvalidSignal(_) => StatusCode::BAD_REQUEST,
                 crate::PorqueMemoryError::Conflict(_) => StatusCode::CONFLICT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             },

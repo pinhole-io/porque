@@ -62,6 +62,20 @@ pub trait TurnStore: Send + Sync {
         row: InsertFeedback,
     ) -> Result<FeedbackRecord, PorqueMemoryError>;
 
+    async fn list_signals_in_range(
+        &self,
+        scope: &AgentScope,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<FeedbackRecord>, PorqueMemoryError>;
+
+    async fn count_matching_denials(
+        &self,
+        scope: &AgentScope,
+        tool: &str,
+        resource: &str,
+    ) -> Result<i64, PorqueMemoryError>;
+
     async fn list_turns_in_range(
         &self,
         scope: &AgentScope,
@@ -87,11 +101,15 @@ pub struct InsertTurn {
 
 pub struct InsertFeedback {
     pub id: Option<Uuid>,
-    pub turn_id: Uuid,
+    pub session_id: Uuid,
+    pub turn_id: Option<Uuid>,
     pub source: String,
     pub target: String,
     pub signal: String,
+    pub category: Option<String>,
+    pub detected_by: String,
     pub confidence: f64,
+    pub severity: f64,
     pub domain: Option<String>,
     pub payload: serde_json::Value,
 }
@@ -137,11 +155,15 @@ struct TurnRow {
 #[derive(FromRow)]
 struct FeedbackRow {
     id: Uuid,
-    turn_id: Uuid,
+    session_id: Uuid,
+    turn_id: Option<Uuid>,
     source: String,
     target: String,
     signal: String,
+    category: Option<String>,
+    detected_by: String,
     confidence: f64,
+    severity: f64,
     domain: Option<String>,
     payload: serde_json::Value,
     created_at: DateTime<Utc>,
@@ -336,25 +358,91 @@ impl TurnStore for PostgresTurnStore {
         scope: &AgentScope,
         row: InsertFeedback,
     ) -> Result<FeedbackRecord, PorqueMemoryError> {
-        self.get_turn(scope, row.turn_id).await?;
+        self.get_session(scope, row.session_id).await?;
+        if let Some(turn_id) = row.turn_id {
+            let turn = self.get_turn(scope, turn_id).await?;
+            if turn.session_id != row.session_id {
+                return Err(PorqueMemoryError::Conflict(
+                    "turn does not belong to session".into(),
+                ));
+            }
+        }
+        let bytes = serde_json::to_vec(&row.payload)?;
+        if bytes.len() > crate::turn::MAX_SIGNAL_PAYLOAD_BYTES {
+            return Err(PorqueMemoryError::InvalidSignal(
+                "signal payload is too large".into(),
+            ));
+        }
         let id = row.id.unwrap_or_else(Uuid::new_v4);
         let fb: FeedbackRow = sqlx::query_as(
             "INSERT INTO feedback_signals
-                (id, turn_id, source, target, signal, confidence, domain, payload)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-             RETURNING id, turn_id, source, target, signal, confidence, domain, payload, created_at",
+                (id, session_id, turn_id, source, target, signal, category, detected_by, confidence, severity, domain, payload)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+             RETURNING id, session_id, turn_id, source, target, signal, category, detected_by, confidence, severity, domain, payload, created_at",
         )
-        .bind(id)
-        .bind(row.turn_id)
-        .bind(row.source)
-        .bind(row.target)
-        .bind(row.signal)
-        .bind(row.confidence)
-        .bind(row.domain)
-        .bind(row.payload)
+            .bind(id)
+            .bind(row.session_id)
+            .bind(row.turn_id)
+            .bind(row.source)
+            .bind(row.target)
+            .bind(row.signal)
+            .bind(row.category)
+            .bind(row.detected_by)
+            .bind(row.confidence)
+            .bind(row.severity)
+            .bind(row.domain)
+            .bind(row.payload)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(fb.into())
+    }
+
+    async fn list_signals_in_range(
+        &self,
+        scope: &AgentScope,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<FeedbackRecord>, PorqueMemoryError> {
+        let agent_key = scope.as_db_key();
+        let rows: Vec<FeedbackRow> = sqlx::query_as(
+            "SELECT id, session_id, turn_id, source, target, signal, category, detected_by, confidence, severity, domain, payload, created_at
+             FROM feedback_signals fs
+             JOIN sessions s ON s.id = fs.session_id
+             WHERE s.agent_id = $1
+               AND fs.created_at >= $2
+               AND fs.created_at < $3
+             ORDER BY fs.created_at ASC",
+        )
+            .bind(agent_key.as_ref())
+            .bind(start)
+            .bind(end)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn count_matching_denials(
+        &self,
+        scope: &AgentScope,
+        tool: &str,
+        resource: &str,
+    ) -> Result<i64, PorqueMemoryError> {
+        let agent_key = scope.as_db_key();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint
+             FROM feedback_signals fs
+             JOIN sessions s ON s.id = fs.session_id
+             WHERE s.agent_id = $1
+               AND fs.signal = 'command_denied'
+               AND COALESCE(fs.payload->>'tool', '') = $2
+               AND COALESCE(fs.payload->>'resource', '') = $3",
+        )
+        .bind(agent_key.as_ref())
+        .bind(tool)
+        .bind(resource)
         .fetch_one(&self.pool)
         .await?;
-        Ok(fb.into())
+        Ok(count)
     }
 
     async fn list_turns_in_range(
@@ -406,11 +494,15 @@ impl From<FeedbackRow> for FeedbackRecord {
     fn from(row: FeedbackRow) -> Self {
         Self {
             id: row.id,
+            session_id: row.session_id,
             turn_id: row.turn_id,
             source: row.source,
             target: row.target,
             signal: row.signal,
+            category: row.category,
+            detected_by: row.detected_by,
             confidence: row.confidence,
+            severity: row.severity,
             domain: row.domain,
             payload: row.payload,
             created_at: row.created_at,

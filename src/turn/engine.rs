@@ -30,6 +30,8 @@ use crate::storage::{
 use crate::training::outbox::enqueue_training_row;
 use crate::{PorqueError, PorqueMemoryError};
 
+use super::feedback::FeedbackHandler;
+use super::signals::{classify_interaction, ImplicitSignal};
 use super::types::{ConversationMode, CreateTurnRequest, SessionRecord, TurnRecord, TurnResponse};
 
 const RECENT_TURN_LIMIT: i64 = 6;
@@ -60,9 +62,16 @@ pub struct TurnEngine {
     llm: Option<LlmClient>,
     system_one: Option<SystemOneClient>,
     graph_context: Arc<dyn GraphContextSource>,
+    feedback: Arc<FeedbackHandler>,
 }
 
-pub(crate) fn session_hint_cache_key(scope: &AgentScope, session_id: Uuid) -> String {
+pub(crate) fn tag_interaction(snapshot: &mut serde_json::Value, implicit: Option<&ImplicitSignal>) {
+    if let Some(found) = implicit {
+        snapshot["interaction_signal"] = found.snapshot_value();
+    }
+}
+
+fn session_hint_cache_key(scope: &AgentScope, session_id: Uuid) -> String {
     format!("{}:session:{session_id}", scope.as_db_key())
 }
 
@@ -86,6 +95,7 @@ impl TurnEngine {
         embedder: Arc<dyn PorqueEmbedder>,
         llm: Option<LlmClient>,
         graph_context: Arc<dyn GraphContextSource>,
+        feedback: Arc<FeedbackHandler>,
     ) -> Self {
         let system_one = SystemOneClient::from_config(&config);
         Self {
@@ -99,6 +109,7 @@ impl TurnEngine {
             llm,
             system_one,
             graph_context,
+            feedback,
         }
     }
 
@@ -287,7 +298,9 @@ impl TurnEngine {
             } else {
                 "disabled"
             };
-        let context_snapshot = serde_json::json!({
+        let recent = self.fetch_recent_turns(scope, session_id).await?;
+        let implicit = self.implicit_signal(&recent, input).await;
+        let mut context_snapshot = serde_json::json!({
             "agent_id": agent_key,
             "retrieval_item_ids": ctx.retrieval.items.iter().map(|i| i.memory.id).collect::<Vec<_>>(),
             "goal_ids": ctx.retrieval.active_goals.iter().map(|g| g.id).collect::<Vec<_>>(),
@@ -296,6 +309,7 @@ impl TurnEngine {
             "graphiti_degraded": ctx.graphiti_degraded,
             "external_agent": external_agent,
         });
+        tag_interaction(&mut context_snapshot, implicit.as_ref());
 
         let turn_number = self.turn_store.next_turn_number(scope, session_id).await?;
         let turn = self
@@ -324,6 +338,8 @@ impl TurnEngine {
             .await?;
 
         self.distill_and_persist(scope, &turn, response).await?;
+        self.record_implicit(scope, session_id, turn.id, implicit)
+            .await;
 
         if self.config.graphiti_url.is_some() && self.config.graphiti_ingest_enabled {
             maybe_spawn_ingest(
@@ -526,7 +542,8 @@ impl TurnEngine {
             } else {
                 "disabled"
             };
-        let context_snapshot = serde_json::json!({
+        let implicit = self.implicit_signal(&recent, &req.input).await;
+        let mut context_snapshot = serde_json::json!({
             "agent_id": agent_key,
             "retrieval_item_ids": retrieval.items.iter().map(|i| i.memory.id).collect::<Vec<_>>(),
             "goal_ids": retrieval.active_goals.iter().map(|g| g.id).collect::<Vec<_>>(),
@@ -534,6 +551,7 @@ impl TurnEngine {
             "graphiti_ingest": graphiti_ingest,
             "graphiti_degraded": graphiti_degraded,
         });
+        tag_interaction(&mut context_snapshot, implicit.as_ref());
 
         let turn = self
             .turn_store
@@ -561,6 +579,8 @@ impl TurnEngine {
             .await?;
 
         self.distill_and_persist(scope, &turn, &response).await?;
+        self.record_implicit(scope, session_id, turn.id, implicit)
+            .await;
 
         if self.config.graphiti_url.is_some() && self.config.graphiti_ingest_enabled {
             maybe_spawn_ingest(
@@ -599,6 +619,33 @@ impl TurnEngine {
             retrieval_query_id,
             profile_version,
         })
+    }
+
+    async fn implicit_signal(&self, recent: &[TurnRecord], input: &str) -> Option<ImplicitSignal> {
+        let previous = recent
+            .iter()
+            .rev()
+            .find_map(|turn| turn.response.as_deref());
+        classify_interaction(self.system_one.as_ref(), previous.unwrap_or(""), input).await
+    }
+
+    async fn record_implicit(
+        &self,
+        scope: &AgentScope,
+        session_id: Uuid,
+        turn_id: Uuid,
+        implicit: Option<ImplicitSignal>,
+    ) {
+        let Some(found) = implicit else {
+            return;
+        };
+        if let Err(error) = self
+            .feedback
+            .record_signal(scope, found.into_request(session_id, turn_id))
+            .await
+        {
+            tracing::warn!(%error, "interaction signal skipped");
+        }
     }
 
     async fn distill_and_persist(

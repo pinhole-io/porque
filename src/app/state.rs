@@ -79,6 +79,12 @@ impl AppState {
 
         let graph_context = build_graph_context(&config);
 
+        let feedback_handler = Arc::new(FeedbackHandler::new(
+            turn_store.clone(),
+            memory_store.clone(),
+            embedder.clone(),
+        ));
+
         let turn_engine = Arc::new(TurnEngine::new(
             config.clone(),
             turn_store.clone(),
@@ -89,11 +95,7 @@ impl AppState {
             embedder,
             llm,
             graph_context.clone(),
-        ));
-
-        let feedback_handler = Arc::new(FeedbackHandler::new(
-            turn_store.clone(),
-            memory_store.clone(),
+            feedback_handler.clone(),
         ));
 
         let scheduler_guard = if config.consolidation_enabled {

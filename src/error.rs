@@ -29,6 +29,9 @@ pub enum PorqueMemoryError {
     #[error("invalid state: {0}")]
     InvalidState(String),
 
+    #[error("invalid signal: {0}")]
+    InvalidSignal(String),
+
     #[error("not found: {0}")]
     NotFound(String),
 

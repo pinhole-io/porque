@@ -122,7 +122,7 @@ impl TurnDistiller for LlmDistiller {
     }
 
     async fn distill_window_patterns(&self, turns: &[(String, String)]) -> Vec<DistilledPattern> {
-        llm_distill_window_patterns(&self.llm, turns)
+        llm_distill_window_patterns(&self.llm, turns, "")
             .await
             .unwrap_or_default()
     }
@@ -163,13 +163,22 @@ pub async fn distill_window_patterns_with_fallback(
     llm: Option<&crate::llm::LlmClient>,
     turns: &[(String, String)],
 ) -> Vec<DistilledPattern> {
+    distill_window_patterns_with_signals(llm, turns, "").await
+}
+
+#[cfg(feature = "server")]
+pub async fn distill_window_patterns_with_signals(
+    llm: Option<&crate::llm::LlmClient>,
+    turns: &[(String, String)],
+    signal_notes: &str,
+) -> Vec<DistilledPattern> {
     if turns.len() < 2 {
         return Vec::new();
     }
     if let Some(llm) = llm {
         match tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            llm_distill_window_patterns(llm, turns),
+            llm_distill_window_patterns(llm, turns, signal_notes),
         )
         .await
         {
@@ -185,6 +194,15 @@ pub async fn distill_window_patterns_with_fallback(
 pub async fn distill_window_patterns_with_fallback(
     _llm: Option<()>,
     _turns: &[(String, String)],
+) -> Vec<DistilledPattern> {
+    Vec::new()
+}
+
+#[cfg(not(feature = "server"))]
+pub async fn distill_window_patterns_with_signals(
+    _llm: Option<()>,
+    _turns: &[(String, String)],
+    _signal_notes: &str,
 ) -> Vec<DistilledPattern> {
     Vec::new()
 }
@@ -691,7 +709,7 @@ Schema:
   ]
 }
 
-Return at most 5 patterns. Never copy transcript text. Only include patterns supported by multiple turns."#;
+Return at most 5 patterns. Never copy transcript text. Only include patterns supported by multiple turns or by repeated interaction signals (corrections, denials, approvals, ignored prompts)."#;
 
 #[cfg(feature = "server")]
 async fn llm_distill_turn(
@@ -713,6 +731,7 @@ async fn llm_distill_turn(
 async fn llm_distill_window_patterns(
     llm: &crate::llm::LlmClient,
     turns: &[(String, String)],
+    signal_notes: &str,
 ) -> Result<Vec<DistilledPattern>, PorqueError> {
     let mut body = String::from("Recent turns:\n");
     for (idx, (input, response)) in turns.iter().enumerate().take(40) {
@@ -722,6 +741,10 @@ async fn llm_distill_window_patterns(
             truncate_chars(input, 400),
             truncate_chars(response, 400),
         ));
+    }
+    if !signal_notes.trim().is_empty() {
+        body.push_str("\n## Interaction signals\n");
+        body.push_str(signal_notes);
     }
     let outcome = llm.complete_turn(WINDOW_PATTERN_SYSTEM, &[], &body).await?;
     let content = outcome.content.unwrap_or_default();

@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::config::PorqueConfig;
 #[cfg(feature = "server")]
 use crate::llm::LlmClient;
-use crate::memory::{distill_window_patterns_with_fallback, MemoryType};
+use crate::memory::{distill_window_patterns_with_signals, MemoryType};
 use crate::scope::AgentScope;
 use crate::storage::{InsertProfileVersion, PorqueMemoryStore, PostgresMemoryStore, UpsertMemory};
 use crate::PorqueMemoryError;
@@ -47,11 +47,13 @@ pub async fn extract_patterns_from_turns(
         .iter()
         .map(|(_, input, response)| (input.clone(), response.clone()))
         .collect();
+    let signal_notes = load_signal_notes(pool, scope, start, end).await?;
 
     #[cfg(feature = "server")]
-    let patterns = distill_window_patterns_with_fallback(llm.as_ref(), &turn_pairs).await;
+    let patterns =
+        distill_window_patterns_with_signals(llm.as_ref(), &turn_pairs, &signal_notes).await;
     #[cfg(not(feature = "server"))]
-    let patterns = distill_window_patterns_with_fallback(None, &turn_pairs).await;
+    let patterns = distill_window_patterns_with_signals(None, &turn_pairs, &signal_notes).await;
 
     if patterns.is_empty() {
         return Ok(Vec::new());
@@ -85,6 +87,88 @@ pub async fn extract_patterns_from_turns(
         created.push(id);
     }
     Ok(created)
+}
+
+async fn load_signal_notes(
+    pool: &PgPool,
+    scope: &AgentScope,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+) -> Result<String, PorqueMemoryError> {
+    let agent_key = scope.as_db_key();
+    let rows: Vec<(String, Option<String>, f64, serde_json::Value)> = sqlx::query_as(
+        "SELECT fs.signal, fs.category, fs.severity, fs.payload
+         FROM feedback_signals fs
+         JOIN sessions s ON s.id = fs.session_id
+         WHERE s.agent_id = $1
+           AND fs.created_at >= $2
+           AND fs.created_at < $3
+         ORDER BY fs.created_at ASC
+         LIMIT 40",
+    )
+    .bind(agent_key.as_ref())
+    .bind(start)
+    .bind(end)
+    .fetch_all(pool)
+    .await?;
+    let notes = rows
+        .into_iter()
+        .map(|(signal, category, severity, payload)| SignalNote {
+            signal,
+            category,
+            severity,
+            tool: payload_text(&payload, "tool"),
+            resource: payload_text(&payload, "resource"),
+            scope: payload_text(&payload, "scope"),
+        })
+        .collect::<Vec<_>>();
+    Ok(format_signal_notes(&notes))
+}
+
+struct SignalNote {
+    signal: String,
+    category: Option<String>,
+    severity: f64,
+    tool: Option<String>,
+    resource: Option<String>,
+    scope: Option<String>,
+}
+
+fn payload_text(payload: &serde_json::Value, key: &str) -> Option<String> {
+    payload
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(|text| clip_note(text, 120))
+        .filter(|text| !text.is_empty())
+}
+
+fn clip_note(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+fn format_signal_notes(notes: &[SignalNote]) -> String {
+    let mut out = String::new();
+    for note in notes.iter().take(40) {
+        out.push_str(&format!(
+            "- signal={} severity={:.2}",
+            note.signal,
+            note.severity.clamp(0.0, 1.0)
+        ));
+        if let Some(category) = &note.category {
+            out.push_str(&format!(" category={category}"));
+        }
+        if let Some(tool) = &note.tool {
+            out.push_str(&format!(" tool={tool}"));
+        }
+        if let Some(scope) = &note.scope {
+            out.push_str(&format!(" scope={scope}"));
+        }
+        if let Some(resource) = &note.resource {
+            out.push_str(&format!(" resource={resource}"));
+        }
+        out.push('\n');
+    }
+    out
 }
 
 pub async fn propose_profile_candidate(
@@ -171,4 +255,24 @@ pub async fn apply_profile_candidate(
     .await?;
 
     Ok(profile_id)
+}
+
+#[cfg(test)]
+mod signal_note_tests {
+    use super::*;
+
+    #[test]
+    fn signal_notes_omit_unlisted_payload_fields() {
+        let notes = format_signal_notes(&[SignalNote {
+            signal: "command_denied".into(),
+            category: None,
+            severity: 0.8,
+            tool: Some("execute".into()),
+            resource: Some("project://desk".into()),
+            scope: Some("once".into()),
+        }]);
+        assert!(notes.contains("tool=execute"));
+        assert!(notes.contains("resource=project://desk"));
+        assert!(!notes.contains("token"));
+    }
 }
