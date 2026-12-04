@@ -3,13 +3,16 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, Query, State},
-    http::StatusCode,
-    response::IntoResponse,
+    extract::{Path, Query, Request, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::app::AppState;
@@ -64,8 +67,7 @@ fn resolve_scope(raw: Option<&str>) -> Result<AgentScope, AppError> {
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/health", get(health))
+    let protected = Router::new()
         .route("/ready", get(ready))
         .route("/v1/sessions", post(create_session))
         .route(
@@ -90,7 +92,60 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/v1/admin/profile/apply/{candidate_id}",
             post(apply_profile),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_token,
+        ));
+
+    Router::new()
+        .route("/health", get(health))
+        .merge(protected)
         .with_state(state)
+}
+
+async fn require_bearer_token(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(response) = reject_unauthorized(state.config.api_token.as_ref(), request.headers())
+    {
+        return response;
+    }
+    next.run(request).await
+}
+
+fn reject_unauthorized(expected: Option<&SecretString>, headers: &HeaderMap) -> Option<Response> {
+    let expected = expected?;
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+    if bearer_matches(expected, presented) {
+        None
+    } else {
+        Some(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorBody {
+                    error: "unauthorized".to_string(),
+                }),
+            )
+                .into_response(),
+        )
+    }
+}
+
+fn bearer_matches(expected: &SecretString, auth_header: Option<&str>) -> bool {
+    let Some(header) = auth_header else {
+        return false;
+    };
+    let Some(presented) = header.strip_prefix("Bearer ") else {
+        return false;
+    };
+    let expected_bytes = expected.expose_secret().as_bytes();
+    let presented_bytes = presented.as_bytes();
+    expected_bytes.len() == presented_bytes.len()
+        && bool::from(expected_bytes.ct_eq(presented_bytes))
 }
 
 async fn health() -> impl IntoResponse {
@@ -361,8 +416,10 @@ impl IntoResponse for AppError {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_scope;
+    use super::{bearer_matches, reject_unauthorized, resolve_scope};
     use crate::scope::{AgentId, AgentScope};
+    use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+    use secrecy::SecretString;
 
     #[test]
     fn resolve_scope_defaults_to_owner_and_rejects_reserved_bots() {
@@ -375,5 +432,40 @@ mod tests {
         );
         assert!(resolve_scope(Some("mine")).is_err());
         assert!(resolve_scope(Some("bot:owner")).is_err());
+    }
+
+    #[test]
+    fn bearer_auth_checks_constant_time_token() {
+        let token = SecretString::from("porque-secret-token");
+        assert!(bearer_matches(&token, Some("Bearer porque-secret-token")));
+        assert!(!bearer_matches(&token, Some("Bearer wrong-token")));
+        assert!(!bearer_matches(&token, Some("Basic porque-secret-token")));
+        assert!(!bearer_matches(&token, None));
+
+        let mut bad_headers = HeaderMap::new();
+        assert_eq!(
+            reject_unauthorized(Some(&token), &bad_headers)
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        bad_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong"),
+        );
+        assert_eq!(
+            reject_unauthorized(Some(&token), &bad_headers)
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer porque-secret-token"),
+        );
+        assert!(reject_unauthorized(Some(&token), &ok_headers).is_none());
+        assert!(reject_unauthorized(None, &HeaderMap::new()).is_none());
     }
 }

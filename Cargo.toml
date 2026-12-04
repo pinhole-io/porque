@@ -13,6 +13,10 @@ server = [
     "dep:axum",
     "dep:superglue",
     "dep:reqwest",
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:subtle",
+    "dep:tokio-rustls",
     "dep:tower-http",
     "dep:tracing-subscriber",
 ]
@@ -72,14 +76,23 @@ qdrant-client = { version = "1.18", optional = true, default-features = true, fe
     "serde",
     "uuid",
 ] }
-redis = { version = "0.27", default-features = false, features = ["tokio-comp", "connection-manager"] }
+redis = { version = "0.27", default-features = false, features = ["tokio-comp", "connection-manager", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
 reqwest = { version = "0.13", optional = true, default-features = false, features = [
     "json",
     "rustls",
 ] }
+rustls = { version = "0.23", optional = true, default-features = false, features = [
+    "aws-lc-rs",
+    "prefer-post-quantum",
+    "std",
+    "tls12",
+] }
+rustls-pki-types = { version = "1", optional = true }
+secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+subtle = { version = "2", optional = true }
 sqlx = { version = "0.9", default-features = false, features = [
     "postgres",
     "runtime-tokio",
@@ -93,6 +106,7 @@ sqlx = { version = "0.9", default-features = false, features = [
 superglue = { path = "../superglue", optional = true }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["logging", "tls12"] }
 tower-http = { version = "0.6", optional = true, features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter", "fmt"] }

@@ -1,7 +1,10 @@
 //! Validated configuration from environment variables.
 
 use std::env;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 
+use secrecy::SecretString;
 use thiserror::Error;
 
 pub const ENV_DATABASE_URL: &str = "PORQUE_DATABASE_URL";
@@ -33,6 +36,12 @@ pub struct PorqueConfig {
     pub typesafe_base_url: Option<String>,
     /// Empty means System One is off. Default `typesafe:jev-latest` when a TypeSafe key exists.
     pub system_one_model: String,
+    /// Optional bearer token required on all HTTP routes except `GET /health`.
+    pub api_token: Option<SecretString>,
+    /// Optional PEM certificate chain path for `porqued` TLS.
+    pub tls_cert_path: Option<PathBuf>,
+    /// Optional PEM private key path for `porqued` TLS.
+    pub tls_key_path: Option<PathBuf>,
 }
 
 /// Non-sensitive behavior and model choices supplied by an external turn owner.
@@ -181,6 +190,29 @@ impl PorqueConfig {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "typesafe:jev-latest".into());
 
+        let api_token = env::var("PORQUE_API_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(SecretString::from);
+
+        let tls_cert_path = env::var("PORQUE_TLS_CERT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let tls_key_path = env::var("PORQUE_TLS_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        if tls_cert_path.is_some() != tls_key_path.is_some() {
+            return Err(ConfigError::Invalid {
+                name: "PORQUE_TLS_CERT",
+                detail: "PORQUE_TLS_CERT and PORQUE_TLS_KEY must both be set".to_string(),
+            });
+        }
+
         Ok(Self {
             database_url,
             redis_url: env::var("REDIS_URL")
@@ -229,7 +261,31 @@ impl PorqueConfig {
             typesafe_api_key,
             typesafe_base_url,
             system_one_model,
+            api_token,
+            tls_cert_path,
+            tls_key_path,
         })
+    }
+
+    /// Require `PORQUE_API_TOKEN` whenever `bind_addr` is not a loopback address.
+    pub fn ensure_public_bind_has_token(&self) -> Result<(), ConfigError> {
+        let addr: SocketAddr = self
+            .bind_addr
+            .trim()
+            .parse()
+            .map_err(|_| ConfigError::Invalid {
+                name: "PORQUE_BIND_ADDR",
+                detail: "expected a socket address".to_string(),
+            })?;
+        if addr.ip().is_loopback() || self.api_token.is_some() {
+            Ok(())
+        } else {
+            Err(ConfigError::Invalid {
+                name: "PORQUE_API_TOKEN",
+                detail: "PORQUE_API_TOKEN is required when binding a non-loopback address"
+                    .to_string(),
+            })
+        }
     }
 }
 
@@ -294,6 +350,9 @@ mod tests {
             typesafe_api_key: Some("not-a-real-key".to_string()),
             typesafe_base_url: Some("https://typesafe.invalid".to_string()),
             system_one_model: "old-system-one".to_string(),
+            api_token: None,
+            tls_cert_path: None,
+            tls_key_path: None,
         };
         let result = config.apply_external_agent_overrides(ExternalAgentOverrides {
             consolidation_enabled: true,
@@ -321,5 +380,45 @@ mod tests {
         assert_eq!(config.embedding_model, "new-embedding");
         assert_eq!(config.embedder_kind, "openai");
         assert_eq!(config.system_one_model, "new-system-one");
+    }
+
+    #[test]
+    fn non_loopback_bind_requires_api_token() {
+        let mut config = PorqueConfig {
+            database_url: "postgres://local".to_string(),
+            redis_url: None,
+            qdrant_url: None,
+            qdrant_collection: "memory".to_string(),
+            qdrant_dims: 1536,
+            openai_api_key: None,
+            openai_base_url: "https://example.invalid".to_string(),
+            openai_model: "m".to_string(),
+            embedding_model: "e".to_string(),
+            embedder_kind: "lexical".to_string(),
+            bind_addr: "0.0.0.0:8080".to_string(),
+            turns_enabled: false,
+            consolidation_enabled: false,
+            clickhouse_url: None,
+            admin_enabled: false,
+            graphiti_url: None,
+            graphiti_max_facts: 10,
+            graphiti_ingest_enabled: false,
+            graphiti_read_timeout_ms: 5000,
+            graphiti_ingest_timeout_ms: 15_000,
+            typesafe_api_key: None,
+            typesafe_base_url: None,
+            system_one_model: String::new(),
+            api_token: None,
+            tls_cert_path: None,
+            tls_key_path: None,
+        };
+        assert!(config.ensure_public_bind_has_token().is_err());
+
+        config.api_token = Some(SecretString::from("test-token"));
+        assert!(config.ensure_public_bind_has_token().is_ok());
+
+        config.api_token = None;
+        config.bind_addr = "127.0.0.1:8080".to_string();
+        assert!(config.ensure_public_bind_has_token().is_ok());
     }
 }

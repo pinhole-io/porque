@@ -245,6 +245,9 @@ mod tests {
             typesafe_api_key: None,
             typesafe_base_url: None,
             system_one_model: String::new(),
+            api_token: None,
+            tls_cert_path: None,
+            tls_key_path: None,
         }
     }
 }

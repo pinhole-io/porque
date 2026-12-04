@@ -117,3 +117,16 @@ impl WarmPathBlobCache for RedisWarmBlobCache {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rediss_url_constructs_tls_client() {
+        let client = redis::Client::open("rediss://cache.example.internal:6379")
+            .expect("rediss:// URL should be accepted when rustls TLS is enabled");
+        assert!(matches!(
+            client.get_connection_info().addr,
+            redis::ConnectionAddr::TcpTls { .. }
+        ));
+    }
+}
