@@ -30,10 +30,6 @@ impl SystemOneClient {
     /// Build a client from validated config. Returns `None` when System One is off.
     #[must_use]
     pub fn from_config(config: &PorqueConfig) -> Option<Self> {
-        let key = config.typesafe_api_key.as_deref()?.trim();
-        if key.is_empty() {
-            return None;
-        }
         if config.system_one_model.trim().is_empty() {
             return None;
         }
@@ -44,7 +40,22 @@ impl SystemOneClient {
             return None;
         }
         let mut credentials = ProviderCredentials::new();
-        credentials.insert_key(ProviderId::TypeSafe, key);
+        match config
+            .typesafe_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            Some(key) => credentials.insert_key(ProviderId::TypeSafe, key),
+            None => {
+                let url = config.gateway_url.as_deref()?.trim();
+                let key = config.gateway_key.as_deref()?.trim();
+                if url.is_empty() || key.is_empty() {
+                    return None;
+                }
+                credentials.set_gateway(url, key);
+            }
+        }
         if let Some(url) = config.typesafe_base_url.as_deref() {
             if !url.trim().is_empty() {
                 credentials.insert_base_url(ProviderId::TypeSafe, url.trim());
@@ -193,6 +204,11 @@ mod tests {
         config.typesafe_api_key = Some("ts-test".into());
         assert!(SystemOneClient::from_config(&config).is_some());
 
+        config.typesafe_api_key = None;
+        config.gateway_url = Some("https://gateway.example".into());
+        config.gateway_key = Some("sgw-test".into());
+        assert!(SystemOneClient::from_config(&config).is_some());
+
         config.system_one_model = "openai:gpt-4o-mini".into();
         assert!(SystemOneClient::from_config(&config).is_none());
     }
@@ -244,6 +260,8 @@ mod tests {
             graphiti_ingest_timeout_ms: 15_000,
             typesafe_api_key: None,
             typesafe_base_url: None,
+            gateway_url: None,
+            gateway_key: None,
             system_one_model: String::new(),
             api_token: None,
             tls_cert_path: None,

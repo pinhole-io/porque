@@ -34,6 +34,10 @@ pub struct PorqueConfig {
     pub graphiti_ingest_timeout_ms: u64,
     pub typesafe_api_key: Option<String>,
     pub typesafe_base_url: Option<String>,
+    /// SuperGlue gateway base URL. System One uses it when no TypeSafe key is set.
+    pub gateway_url: Option<String>,
+    /// SuperGlue gateway bearer. System One uses it when no TypeSafe key is set.
+    pub gateway_key: Option<String>,
     /// Empty means System One is off. Default `typesafe:jev-latest` when a TypeSafe key exists.
     pub system_one_model: String,
     /// Optional bearer token required on all HTTP routes except `GET /health`.
@@ -180,6 +184,14 @@ impl PorqueConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let gateway_url = env::var("SUPERGLUE_GATEWAY_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        let gateway_key = env::var("SUPERGLUE_GATEWAY_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let typesafe_base_url = env::var("TYPESAFE_BASE_URL")
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -260,6 +272,8 @@ impl PorqueConfig {
                 .unwrap_or(15_000),
             typesafe_api_key,
             typesafe_base_url,
+            gateway_url,
+            gateway_key,
             system_one_model,
             api_token,
             tls_cert_path,
@@ -349,6 +363,8 @@ mod tests {
             graphiti_ingest_timeout_ms: 15_000,
             typesafe_api_key: Some("not-a-real-key".to_string()),
             typesafe_base_url: Some("https://typesafe.invalid".to_string()),
+            gateway_url: None,
+            gateway_key: None,
             system_one_model: "old-system-one".to_string(),
             api_token: None,
             tls_cert_path: None,
@@ -407,6 +423,8 @@ mod tests {
             graphiti_ingest_timeout_ms: 15_000,
             typesafe_api_key: None,
             typesafe_base_url: None,
+            gateway_url: None,
+            gateway_key: None,
             system_one_model: String::new(),
             api_token: None,
             tls_cert_path: None,
