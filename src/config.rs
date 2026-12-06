@@ -10,6 +10,26 @@ use thiserror::Error;
 pub const ENV_DATABASE_URL: &str = "PORQUE_DATABASE_URL";
 pub const ENV_DATABASE_URL_ALT: &str = "DATABASE_URL";
 
+/// Local compose database. Harn uses this when Mancer starts it with a clean environment.
+const LOCAL_DATABASE_URL: &str = "postgres://postgres:postgres@127.0.0.1:5432/porque";
+
+fn resolve_database_url(
+    primary: Option<&str>,
+    alternate: Option<&str>,
+    fallback: Option<&str>,
+) -> Result<String, ConfigError> {
+    [primary, alternate, fallback]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or(ConfigError::MissingDatabaseUrl(
+            ENV_DATABASE_URL,
+            ENV_DATABASE_URL_ALT,
+        ))
+}
+
 #[derive(Debug, Clone)]
 pub struct PorqueConfig {
     pub database_url: String,
@@ -74,7 +94,7 @@ pub enum ConfigError {
 
 impl PorqueConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_env_with_turns(None)
+        Self::from_env_with_turns(None, None)
     }
 
     /// Load configuration for a host that owns the model loop.
@@ -82,7 +102,7 @@ impl PorqueConfig {
     /// This mode disables Porque's internal turn completer and does not require
     /// `OPENAI_API_KEY`.
     pub fn from_env_for_external_agent() -> Result<Self, ConfigError> {
-        Self::from_env_with_turns(Some(false))
+        Self::from_env_with_turns(Some(false), Some(LOCAL_DATABASE_URL))
     }
 
     /// Load connection and authentication values from the environment, then apply host settings.
@@ -149,16 +169,15 @@ impl PorqueConfig {
         Ok(())
     }
 
-    fn from_env_with_turns(turns_enabled: Option<bool>) -> Result<Self, ConfigError> {
-        let database_url = env::var(ENV_DATABASE_URL)
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| env::var(ENV_DATABASE_URL_ALT).ok())
-            .filter(|s| !s.trim().is_empty())
-            .ok_or(ConfigError::MissingDatabaseUrl(
-                ENV_DATABASE_URL,
-                ENV_DATABASE_URL_ALT,
-            ))?;
+    fn from_env_with_turns(
+        turns_enabled: Option<bool>,
+        database_fallback: Option<&str>,
+    ) -> Result<Self, ConfigError> {
+        let database_url = resolve_database_url(
+            env::var(ENV_DATABASE_URL).ok().as_deref(),
+            env::var(ENV_DATABASE_URL_ALT).ok().as_deref(),
+            database_fallback,
+        )?;
 
         let turns_enabled =
             turns_enabled.unwrap_or_else(|| env_truthy("PORQUE_TURNS_ENABLED", true));
@@ -336,6 +355,20 @@ mod tests {
     fn missing_database_url_is_actionable() {
         let err = PorqueConfig::from_env().unwrap_err();
         assert!(matches!(err, ConfigError::MissingDatabaseUrl(..)));
+    }
+
+    #[test]
+    fn external_agent_uses_the_local_database_when_unset() {
+        assert_eq!(
+            resolve_database_url(None, None, Some(LOCAL_DATABASE_URL)).expect("url"),
+            LOCAL_DATABASE_URL
+        );
+        assert_eq!(
+            resolve_database_url(Some("postgres://file"), None, Some(LOCAL_DATABASE_URL))
+                .expect("url"),
+            "postgres://file"
+        );
+        assert!(resolve_database_url(None, Some("  "), None).is_err());
     }
 
     #[test]
