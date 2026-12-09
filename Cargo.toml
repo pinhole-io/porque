@@ -23,6 +23,8 @@ server = [
 clickhouse = ["dep:clickhouse"]
 # Scripted multi-turn scenario demos (`agent_scenario_demo`).
 scenario-harness = []
+# Start the local Postgres, Redis, Qdrant, Neo4j, and Graphiti containers.
+local-docker = ["dep:bollard", "dep:futures-util"]
 
 [[bin]]
 name = "porqued"
@@ -64,6 +66,8 @@ required-features = ["server"]
 
 [dependencies]
 async-trait = "0.1"
+bollard = { version = "0.21", optional = true }
+futures-util = { version = "0.3", optional = true }
 axum = { version = "0.8", optional = true, default-features = false, features = [
     "json",
     "tokio",

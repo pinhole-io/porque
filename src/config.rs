@@ -11,7 +11,7 @@ pub const ENV_DATABASE_URL: &str = "PORQUE_DATABASE_URL";
 pub const ENV_DATABASE_URL_ALT: &str = "DATABASE_URL";
 
 /// Local compose database. Harn uses this when Mancer starts it with a clean environment.
-const LOCAL_DATABASE_URL: &str = "postgres://postgres:postgres@127.0.0.1:5432/porque";
+pub(crate) const LOCAL_DATABASE_URL: &str = "postgres://postgres:postgres@127.0.0.1:5432/porque";
 
 fn resolve_database_url(
     primary: Option<&str>,

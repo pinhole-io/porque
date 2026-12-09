@@ -2,6 +2,9 @@
 //!
 //! See `docs/memory-system.md`, `docs/memory-runbook.md`, and `docs/architecture.md`.
 
+#[cfg(feature = "local-docker")]
+pub mod local_stack;
+
 pub mod artifacts;
 pub mod audit;
 pub mod config;
