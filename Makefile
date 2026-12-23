@@ -93,7 +93,7 @@ wait-infra: infra-up ## Wait until Postgres, Redis, Qdrant, and Graphiti accept 
 ##@ Application
 
 build: ## Build porqued binary
-	cargo build --bin porqued
+	cargo build --locked --bin porqued
 
 server: ## Run porqued (infra must already be up; set OPENAI_API_KEY in .env)
 	@$(MAKE) check-openai
@@ -123,4 +123,4 @@ fmt: ## Format Rust sources
 	cargo fmt
 
 test: ## Run unit tests
-	cargo test
+	cargo test --locked

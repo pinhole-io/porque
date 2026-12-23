@@ -2,7 +2,7 @@
 
 Standalone personal intelligence system: durable memory, turn harness, HTTP API, consolidation, and optional analytics. Execution of external agents/tools stays out of scope — Porque owns identity, memory, profile, goals, retrieval, and conversation policy.
 
-**MSRV:** Rust 1.75 (`rust-version` in `Cargo.toml`)
+**MSRV:** Rust 1.100.1 (`rust-toolchain.toml` pins the channel)
 
 ## What ships today
 
