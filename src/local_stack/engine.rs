@@ -29,15 +29,14 @@ use crate::config::LOCAL_DATABASE_URL;
 const ENSURE_BUDGET: Duration = Duration::from_secs(120);
 
 struct LocalUrl {
-    key: &'static str,
     value: &'static str,
     already_set: bool,
 }
 
-pub(crate) async fn drive(plan: StackPlan, env: &LocalEnv, publish_env: bool) -> StackReport {
+pub(crate) async fn drive(plan: StackPlan, env: &LocalEnv) -> StackReport {
     let deadline = Instant::now() + ENSURE_BUDGET;
     let Ok(docker) = Docker::connect_with_local_defaults() else {
-        return without_docker(plan, env, publish_env).await;
+        return without_docker(plan, env).await;
     };
 
     let (postgres, redis, qdrant) = tokio::join!(
@@ -46,11 +45,9 @@ pub(crate) async fn drive(plan: StackPlan, env: &LocalEnv, publish_env: bool) ->
             plan.postgres,
             spec::postgres_spec(),
             LocalUrl {
-                key: "PORQUE_DATABASE_URL",
                 value: LOCAL_DATABASE_URL,
                 already_set: env.database_url.is_some() || env.database_url_alt.is_some(),
             },
-            publish_env,
             deadline,
         ),
         one_service(
@@ -58,11 +55,9 @@ pub(crate) async fn drive(plan: StackPlan, env: &LocalEnv, publish_env: bool) ->
             plan.redis,
             spec::redis_spec(),
             LocalUrl {
-                key: "REDIS_URL",
                 value: LOCAL_REDIS_URL,
                 already_set: env.redis_url.is_some() || env.porque_redis_url.is_some(),
             },
-            publish_env,
             deadline,
         ),
         one_service(
@@ -70,79 +65,81 @@ pub(crate) async fn drive(plan: StackPlan, env: &LocalEnv, publish_env: bool) ->
             plan.qdrant,
             spec::qdrant_spec(),
             LocalUrl {
-                key: "QDRANT_URL",
                 value: LOCAL_QDRANT_URL,
                 already_set: env.qdrant_url.is_some(),
             },
-            publish_env,
             deadline,
         ),
     );
 
     let graphiti = if plan.graphiti {
-        graphiti_pair(&docker, env, publish_env, deadline).await
+        graphiti_pair(&docker, env, deadline).await
     } else {
-        ServiceState::Skipped
+        (ServiceState::Skipped, None)
     };
 
     StackReport {
-        postgres,
-        redis,
-        qdrant,
-        graphiti,
+        postgres: postgres.0,
+        redis: redis.0,
+        qdrant: qdrant.0,
+        graphiti: graphiti.0,
+        database_url: postgres.1,
+        redis_url: redis.1,
+        qdrant_url: qdrant.1,
+        graphiti_url: graphiti.1,
     }
 }
 
-async fn without_docker(plan: StackPlan, env: &LocalEnv, publish_env: bool) -> StackReport {
+async fn without_docker(plan: StackPlan, env: &LocalEnv) -> StackReport {
+    let postgres = ready_if_port_open(
+        plan.postgres,
+        POSTGRES_NAME,
+        5432,
+        LocalUrl {
+            value: LOCAL_DATABASE_URL,
+            already_set: env.database_url.is_some() || env.database_url_alt.is_some(),
+        },
+    )
+    .await;
+    let redis = ready_if_port_open(
+        plan.redis,
+        REDIS_NAME,
+        6379,
+        LocalUrl {
+            value: LOCAL_REDIS_URL,
+            already_set: env.redis_url.is_some() || env.porque_redis_url.is_some(),
+        },
+    )
+    .await;
+    let qdrant = ready_if_port_open(
+        plan.qdrant,
+        QDRANT_NAME,
+        6334,
+        LocalUrl {
+            value: LOCAL_QDRANT_URL,
+            already_set: env.qdrant_url.is_some(),
+        },
+    )
+    .await;
+    let graphiti = ready_if_port_open(
+        plan.graphiti,
+        GRAPHITI_NAME,
+        18000,
+        LocalUrl {
+            value: LOCAL_GRAPHITI_URL,
+            already_set: env.graphiti_url.is_some(),
+        },
+    )
+    .await;
     StackReport {
-        postgres: ready_if_port_open(
-            plan.postgres,
-            POSTGRES_NAME,
-            5432,
-            LocalUrl {
-                key: "PORQUE_DATABASE_URL",
-                value: LOCAL_DATABASE_URL,
-                already_set: env.database_url.is_some() || env.database_url_alt.is_some(),
-            },
-            publish_env,
-        )
-        .await,
-        redis: ready_if_port_open(
-            plan.redis,
-            REDIS_NAME,
-            6379,
-            LocalUrl {
-                key: "REDIS_URL",
-                value: LOCAL_REDIS_URL,
-                already_set: env.redis_url.is_some() || env.porque_redis_url.is_some(),
-            },
-            publish_env,
-        )
-        .await,
-        qdrant: ready_if_port_open(
-            plan.qdrant,
-            QDRANT_NAME,
-            6334,
-            LocalUrl {
-                key: "QDRANT_URL",
-                value: LOCAL_QDRANT_URL,
-                already_set: env.qdrant_url.is_some(),
-            },
-            publish_env,
-        )
-        .await,
-        graphiti: ready_if_port_open(
-            plan.graphiti,
-            GRAPHITI_NAME,
-            18000,
-            LocalUrl {
-                key: "PORQUE_GRAPHITI_URL",
-                value: LOCAL_GRAPHITI_URL,
-                already_set: env.graphiti_url.is_some(),
-            },
-            publish_env,
-        )
-        .await,
+        postgres: postgres.0,
+        redis: redis.0,
+        qdrant: qdrant.0,
+        graphiti: graphiti.0,
+        database_url: postgres.1,
+        redis_url: redis.1,
+        qdrant_url: qdrant.1,
+        graphiti_url: graphiti.1,
     }
 }
 
@@ -151,18 +148,19 @@ async fn ready_if_port_open(
     name: &'static str,
     port: u16,
     url: LocalUrl,
-    publish_env: bool,
-) -> ServiceState {
+) -> (ServiceState, Option<String>) {
     if !wanted {
-        return ServiceState::Skipped;
+        return (ServiceState::Skipped, None);
     }
     if port_open(port).await {
-        publish(&url, publish_env);
-        ServiceState::Ready
+        (ServiceState::Ready, published_url(&url))
     } else {
-        ServiceState::Unavailable {
-            detail: format!("{name}: docker is unavailable"),
-        }
+        (
+            ServiceState::Unavailable {
+                detail: format!("{name}: docker is unavailable"),
+            },
+            None,
+        )
     }
 }
 
@@ -171,62 +169,46 @@ async fn one_service(
     wanted: bool,
     spec: ServiceSpec,
     url: LocalUrl,
-    publish_env: bool,
     deadline: Instant,
-) -> ServiceState {
+) -> (ServiceState, Option<String>) {
     if !wanted {
-        return ServiceState::Skipped;
+        return (ServiceState::Skipped, None);
     }
     match ensure_container(docker, &spec, deadline).await {
-        Ok(()) => {
-            publish(&url, publish_env);
-            ServiceState::Ready
-        }
-        Err(detail) => ServiceState::Unavailable { detail },
+        Ok(()) => (ServiceState::Ready, published_url(&url)),
+        Err(detail) => (ServiceState::Unavailable { detail }, None),
     }
 }
 
 async fn graphiti_pair(
     docker: &Docker,
     env: &LocalEnv,
-    publish_env: bool,
     deadline: Instant,
-) -> ServiceState {
+) -> (ServiceState, Option<String>) {
+    let url = LocalUrl {
+        value: LOCAL_GRAPHITI_URL,
+        already_set: env.graphiti_url.is_some(),
+    };
     if container_exists(docker, GRAPHITI_NAME).await != Some(true) && port_open(18000).await {
-        publish(
-            &LocalUrl {
-                key: "PORQUE_GRAPHITI_URL",
-                value: LOCAL_GRAPHITI_URL,
-                already_set: env.graphiti_url.is_some(),
-            },
-            publish_env,
-        );
-        return ServiceState::Ready;
+        return (ServiceState::Ready, published_url(&url));
     }
     if let Err(detail) = ensure_network(docker).await {
-        return ServiceState::Unavailable { detail };
+        return (ServiceState::Unavailable { detail }, None);
     }
     if let Err(detail) = ensure_container(docker, &spec::neo4j_spec(), deadline).await {
-        return ServiceState::Unavailable { detail };
+        return (ServiceState::Unavailable { detail }, None);
     }
     if !wait_port(7687, deadline).await {
-        return ServiceState::Unavailable {
-            detail: format!("{NEO4J_NAME}: port 7687 did not open"),
-        };
+        return (
+            ServiceState::Unavailable {
+                detail: format!("{NEO4J_NAME}: port 7687 did not open"),
+            },
+            None,
+        );
     }
     match ensure_container(docker, &spec::graphiti_spec(), deadline).await {
-        Ok(()) => {
-            publish(
-                &LocalUrl {
-                    key: "PORQUE_GRAPHITI_URL",
-                    value: LOCAL_GRAPHITI_URL,
-                    already_set: env.graphiti_url.is_some(),
-                },
-                publish_env,
-            );
-            ServiceState::Ready
-        }
-        Err(detail) => ServiceState::Unavailable { detail },
+        Ok(()) => (ServiceState::Ready, published_url(&url)),
+        Err(detail) => (ServiceState::Unavailable { detail }, None),
     }
 }
 
@@ -404,9 +386,11 @@ async fn wait_port(port: u16, deadline: Instant) -> bool {
     }
 }
 
-fn publish(url: &LocalUrl, publish_env: bool) {
-    if publish_env && !url.already_set {
-        super::set_local_url(url.key, url.value);
+fn published_url(url: &LocalUrl) -> Option<String> {
+    if url.already_set {
+        None
+    } else {
+        Some(url.value.to_string())
     }
 }
 
@@ -432,7 +416,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a local Docker daemon"]
     async fn local_stack_publishes_loopback_and_shares_the_porque_network() {
-        let report = drive(StackPlan::all(), &LocalEnv::default(), false).await;
+        let report = drive(StackPlan::all(), &LocalEnv::default()).await;
         assert!(
             matches!(report.postgres, ServiceState::Ready),
             "postgres: {report:?}"

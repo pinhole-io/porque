@@ -114,6 +114,35 @@ impl PorqueConfig {
         Ok(config)
     }
 
+    /// Apply local stack URLs when the matching environment variables are unset.
+    #[cfg(feature = "local-docker")]
+    pub fn apply_local_stack(&mut self, stack: &crate::local_stack::StackReport) {
+        if let Some(url) = stack.database_url.as_deref() {
+            if env_unset(ENV_DATABASE_URL) && env_unset(ENV_DATABASE_URL_ALT) {
+                self.database_url = url.to_string();
+            }
+        }
+        if let Some(url) = stack.redis_url.as_deref() {
+            if env_unset("REDIS_URL") && env_unset("PORQUE_REDIS_URL") {
+                self.redis_url = Some(url.to_string());
+            }
+        }
+        if let Some(url) = stack.qdrant_url.as_deref() {
+            if env_unset("QDRANT_URL") {
+                self.qdrant_url = Some(url.to_string());
+            }
+        }
+        if let Some(url) = stack.graphiti_url.as_deref() {
+            if env_unset("PORQUE_GRAPHITI_URL") {
+                let ingest_unset = env::var("PORQUE_GRAPHITI_INGEST_ENABLED").is_err();
+                self.graphiti_url = Some(url.to_string());
+                if ingest_unset {
+                    self.graphiti_ingest_enabled = true;
+                }
+            }
+        }
+    }
+
     fn apply_external_agent_overrides(
         &mut self,
         overrides: ExternalAgentOverrides,
@@ -347,9 +376,89 @@ fn env_truthy(name: &str, default: bool) -> bool {
     }
 }
 
+#[cfg(feature = "local-docker")]
+fn env_unset(name: &str) -> bool {
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "local-docker")]
+    #[test]
+    fn local_stack_urls_fill_unset_connections() {
+        use crate::local_stack::{ServiceState, StackReport};
+
+        let stack = StackReport {
+            postgres: ServiceState::Ready,
+            redis: ServiceState::Ready,
+            qdrant: ServiceState::Ready,
+            graphiti: ServiceState::Ready,
+            database_url: Some(LOCAL_DATABASE_URL.to_string()),
+            redis_url: Some(crate::local_stack::LOCAL_REDIS_URL.to_string()),
+            qdrant_url: Some(crate::local_stack::LOCAL_QDRANT_URL.to_string()),
+            graphiti_url: Some(crate::local_stack::LOCAL_GRAPHITI_URL.to_string()),
+        };
+        let mut config = PorqueConfig {
+            database_url: "postgres://already".to_string(),
+            redis_url: None,
+            qdrant_url: None,
+            qdrant_collection: "memory".to_string(),
+            qdrant_dims: 1536,
+            openai_api_key: None,
+            openai_base_url: "https://example.invalid".to_string(),
+            openai_model: "m".to_string(),
+            embedding_model: "e".to_string(),
+            embedder_kind: "lexical".to_string(),
+            bind_addr: "127.0.0.1:8080".to_string(),
+            turns_enabled: false,
+            consolidation_enabled: false,
+            clickhouse_url: None,
+            admin_enabled: false,
+            graphiti_url: None,
+            graphiti_max_facts: 10,
+            graphiti_ingest_enabled: false,
+            graphiti_read_timeout_ms: 5000,
+            graphiti_ingest_timeout_ms: 15_000,
+            typesafe_api_key: None,
+            typesafe_base_url: None,
+            gateway_url: None,
+            gateway_key: None,
+            system_one_model: String::new(),
+            api_token: None,
+            tls_cert_path: None,
+            tls_key_path: None,
+        };
+        config.apply_local_stack(&stack);
+        if env_unset(ENV_DATABASE_URL) && env_unset(ENV_DATABASE_URL_ALT) {
+            assert_eq!(config.database_url, LOCAL_DATABASE_URL);
+        } else {
+            assert_eq!(config.database_url, "postgres://already");
+        }
+        if env_unset("REDIS_URL") && env_unset("PORQUE_REDIS_URL") {
+            assert_eq!(
+                config.redis_url.as_deref(),
+                Some(crate::local_stack::LOCAL_REDIS_URL)
+            );
+        }
+        if env_unset("QDRANT_URL") {
+            assert_eq!(
+                config.qdrant_url.as_deref(),
+                Some(crate::local_stack::LOCAL_QDRANT_URL)
+            );
+        }
+        if env_unset("PORQUE_GRAPHITI_URL") {
+            assert_eq!(
+                config.graphiti_url.as_deref(),
+                Some(crate::local_stack::LOCAL_GRAPHITI_URL)
+            );
+        }
+    }
 
     #[test]
     fn missing_database_url_is_actionable() {

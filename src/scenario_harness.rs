@@ -1168,18 +1168,18 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
         k += 1;
 
         // Push-mode: churn DB + Qdrant periodically
-        if cfg.push_limits && k % 9 == 0 {
+        if cfg.push_limits && k.is_multiple_of(9) {
             spam_indexed_batch(
                 &harness,
                 &mut stress_mem_ids,
                 k,
-                if k % 18 == 0 { 12 } else { 4 },
+                if k.is_multiple_of(18) { 12 } else { 4 },
             )
             .await?;
         }
 
         // Triple retrieve (same outer turn counter) — hammers retrieval_log + caches
-        if cfg.push_limits && k % 17 == 0 {
+        if cfg.push_limits && k.is_multiple_of(17) {
             for sub in 1u32..=3u32 {
                 let stress_seed =
                     format!("extreme_burst{sub}_{k} porque memory saturation {ctx_token}");
@@ -1209,7 +1209,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                         &format!("extreme burst {sub}/3"),
                         q,
                         o,
-                        (cfg.push_limits && (k / 17 + sub as usize) % 2 != 0)
+                        (cfg.push_limits && !(k / 17 + sub as usize).is_multiple_of(2))
                             .then_some(hint_refs.as_slice()),
                         cfg.verbose,
                     )
@@ -1225,7 +1225,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
             Some("infra"),
             &["porque"],
             &[ids.goal_a],
-            if k % 2 == 0 {
+            if k.is_multiple_of(2) {
                 Some("concise")
             } else {
                 Some("detailed explanation")
@@ -1248,9 +1248,9 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                 q,
                 o,
                 (if cfg.push_limits {
-                    k % 4 != 0
+                    !k.is_multiple_of(4)
                 } else {
-                    k % 5 != 0
+                    !k.is_multiple_of(5)
                 })
                 .then_some(hint_refs.as_slice()),
                 cfg.verbose,
@@ -1267,7 +1267,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
                 harness.session_id,
             )
             .await?;
-        } else if k % 2 == 0 {
+        } else if k.is_multiple_of(2) {
             if let Some(first) = out.items.first() {
                 reinforce_pathway(
                     harness.store.as_ref(),
@@ -1310,7 +1310,7 @@ pub async fn run() -> Result<ScenarioRunSummary, PorqueMemoryError> {
 
 fn stress_hint_selection(base: &[Uuid], stress_pool: &[Uuid], k: usize, push: bool) -> Vec<Uuid> {
     let mut v = base.to_vec();
-    if push && !stress_pool.is_empty() && k % 6 == 0 {
+    if push && !stress_pool.is_empty() && k.is_multiple_of(6) {
         for id in stress_pool.iter().take(40).copied() {
             v.push(id);
         }
@@ -1336,20 +1336,20 @@ fn stress_opts_mix(k: usize, push: bool, o: &mut RetrieveOpts) {
             2 | 3 => 32,
             _ => 14,
         };
-        if k % 8 == 0 {
+        if k.is_multiple_of(8) {
             o.max_goal_items = 0;
             o.include_latest_profile = false;
         } else if k % 8 == 1 {
             o.max_goal_items = 8;
             o.include_latest_profile = true;
         }
-        o.include_non_stable_memories = k % 2 == 0;
+        o.include_non_stable_memories = k.is_multiple_of(2);
         return;
     }
-    if k % 3 == 0 {
+    if k.is_multiple_of(3) {
         o.include_non_stable_memories = true;
     }
-    if k % 4 == 0 {
+    if k.is_multiple_of(4) {
         o.max_budget_items = 6;
     }
 }
@@ -1444,7 +1444,7 @@ async fn stress_reinforce_push(
             }
         }
         3 | 7 => {
-            let target = if k % 2 == 0 {
+            let target = if k.is_multiple_of(2) {
                 ids.alt_pattern
             } else {
                 ids.exec_pattern

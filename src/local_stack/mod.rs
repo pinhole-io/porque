@@ -26,12 +26,20 @@ pub enum ServiceState {
 }
 
 /// Result for each service [`ensure`] considered.
+///
+/// A URL is present when that service became ready and the matching
+/// environment variable was unset. Callers apply those URLs to
+/// [`crate::config::PorqueConfig`]. This report does not write process env.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StackReport {
     pub postgres: ServiceState,
     pub redis: ServiceState,
     pub qdrant: ServiceState,
     pub graphiti: ServiceState,
+    pub database_url: Option<String>,
+    pub redis_url: Option<String>,
+    pub qdrant_url: Option<String>,
+    pub graphiti_url: Option<String>,
 }
 
 impl StackReport {
@@ -41,7 +49,16 @@ impl StackReport {
             redis: ServiceState::Skipped,
             qdrant: ServiceState::Skipped,
             graphiti: ServiceState::Skipped,
+            database_url: None,
+            redis_url: None,
+            qdrant_url: None,
+            graphiti_url: None,
         }
+    }
+
+    /// Fill connection URLs that became ready when the matching variables are unset.
+    pub fn apply_unset_urls(&self, config: &mut crate::config::PorqueConfig) {
+        config.apply_local_stack(self);
     }
 }
 
@@ -124,17 +141,17 @@ impl StackPlan {
     }
 }
 
-/// Ensure the local stack. Set a local URL only when that variable is unset and the service is ready.
+/// Ensure the local stack. Put a local URL on the report only when that variable is unset and the service is ready.
 pub async fn ensure() -> StackReport {
     let env = LocalEnv::capture();
-    apply(StackPlan::from_env(&env), &env, true).await
+    apply(StackPlan::from_env(&env), &env).await
 }
 
-pub(crate) async fn apply(plan: StackPlan, env: &LocalEnv, publish_env: bool) -> StackReport {
+pub(crate) async fn apply(plan: StackPlan, env: &LocalEnv) -> StackReport {
     if plan.none() {
         return StackReport::skipped();
     }
-    engine::drive(plan, env, publish_env).await
+    engine::drive(plan, env).await
 }
 
 fn nonempty(name: &str) -> Option<String> {
@@ -142,12 +159,6 @@ fn nonempty(name: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-}
-
-pub(crate) fn set_local_url(key: &str, value: &str) {
-    // SAFETY: `key` and `value` are fixed local endpoints chosen in this module.
-    // `ensure` runs once on the startup task before Porque reads configuration.
-    unsafe { env::set_var(key, value) }
 }
 
 #[cfg(test)]
