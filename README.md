@@ -140,10 +140,22 @@ let response = state.turn_engine.process_turn(session_id, request).await?;
 
 **Safety boundaries:**
 
-- Cross-scope memory reads run only inside `ideas::slices` when `Owner` or `Chief` starts the run. Bot runs read only that bot's scope.
+- Cross-scope memory reads run only inside `ideas::slices` when `AgentScope::Owner` or `AgentScope::Chief` starts the run. `AgentScope::Bot(AgentId)` runs read only that bot's scope.
 - Unproven ideas stay in Postgres (`idea_runs` and `ideas`), never in Qdrant, and `persist_distilled_fact` skips facts that closely match unproven ideas.
 - Real embeddings are required. `PORQUE_EMBEDDER=lexical` stops an ideas run with an error.
 - Startup marks active runs as `interrupted`.
+
+**Default limits (`IdeasEngineConfig`):**
+
+| Field | Default | Limit |
+| --- | --- | --- |
+| `max_rounds` | `3` | Maximum research and filter rounds per run |
+| `max_model_calls` | `120` | Model call budget per run |
+| `max_prior_work_per_round` | `6` | Candidates sent to prior-work check per round |
+| `max_tests_per_round` | `4` | Code candidates tested per round |
+| `min_final_ideas` | `3` | Minimum selected ideas target |
+| `max_final_ideas` | `5` | Maximum selected ideas per run |
+| `test_timeout_secs` | `60` | Per-test timeout in seconds |
 
 ## Cargo features
 
