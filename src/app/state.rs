@@ -10,6 +10,10 @@ use crate::config::PorqueConfig;
 use crate::consolidation::spawn_scheduler;
 use crate::embedder::{build_embedder, PorqueEmbedder};
 use crate::graphiti::{build_graph_context, GraphContextSource};
+use crate::ideas::{
+    IdeaResearcher, IdeaStore, IdeaTester, IdeasEngine, IdeasEngineConfig,
+    PostgresIdeaMemoryReader, PostgresIdeaStore,
+};
 use crate::llm::LlmClient;
 use crate::storage::{
     LocalHotCache, LocalWarmBlobCache, MemoryVectorIndex, NoopVectorIndex, PostgresMemoryStore,
@@ -40,6 +44,10 @@ pub struct AppState {
     pub turn_engine: Arc<TurnEngine>,
     pub feedback_handler: Arc<FeedbackHandler>,
     pub graph_context: Arc<dyn GraphContextSource>,
+    pub idea_store: Arc<PostgresIdeaStore>,
+    pub idea_memory_reader: Arc<PostgresIdeaMemoryReader>,
+    embedder: Arc<dyn PorqueEmbedder>,
+    idea_llm: Option<Arc<LlmClient>>,
     scheduler_guard: Option<Arc<SchedulerGuard>>,
 }
 
@@ -58,6 +66,12 @@ impl AppState {
         let memory_store = Arc::new(PostgresMemoryStore::new(pool.clone()));
         let turn_store: Arc<dyn TurnStore> = Arc::new(PostgresTurnStore::new(pool.clone()));
         let artifact_store = ArtifactStore::new(pool.clone());
+        let idea_store = Arc::new(PostgresIdeaStore::new(pool.clone()));
+        idea_store
+            .mark_active_runs_interrupted()
+            .await
+            .map_err(PorqueError::Memory)?;
+        let idea_memory_reader = Arc::new(PostgresIdeaMemoryReader::new(memory_store.clone()));
 
         let vector_index: Arc<dyn MemoryVectorIndex> = build_vector_index(&config).await?;
         let (hot_cache, warm_cache) = build_caches(&config).await?;
@@ -73,6 +87,11 @@ impl AppState {
         // A host can own the visible turn while Porque uses the client only for distillation.
         let llm = if should_build_llm(config.turns_enabled, config.openai_api_key.is_some()) {
             Some(LlmClient::from_config(&config)?)
+        } else {
+            None
+        };
+        let idea_llm = if config.openai_api_key.is_some() {
+            Some(Arc::new(LlmClient::from_config(&config)?))
         } else {
             None
         };
@@ -92,7 +111,7 @@ impl AppState {
             vector_index,
             hot_cache,
             warm_cache,
-            embedder,
+            embedder.clone(),
             llm,
             graph_context.clone(),
             feedback_handler.clone(),
@@ -116,7 +135,29 @@ impl AppState {
             turn_engine,
             feedback_handler,
             graph_context,
+            idea_store,
+            idea_memory_reader,
+            embedder,
+            idea_llm,
             scheduler_guard,
+        })
+    }
+
+    /// Construct an [`IdeasEngine`] wired to host-provided researcher and sandbox tester adapters.
+    pub fn ideas_engine(
+        &self,
+        researcher: Arc<dyn IdeaResearcher>,
+        tester: Arc<dyn IdeaTester>,
+    ) -> Result<IdeasEngine, PorqueError> {
+        let model = self.idea_llm.clone().ok_or(PorqueError::TurnsDisabled)?;
+        Ok(IdeasEngine {
+            store: self.idea_store.clone(),
+            memory_reader: self.idea_memory_reader.clone(),
+            embedder: self.embedder.clone(),
+            model,
+            researcher,
+            tester,
+            config: IdeasEngineConfig::default(),
         })
     }
 

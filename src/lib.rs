@@ -11,6 +11,7 @@ pub mod config;
 pub mod consolidation;
 pub mod embedder;
 pub mod error;
+pub mod ideas;
 pub mod memory;
 pub mod persona;
 pub mod profile;

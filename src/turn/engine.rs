@@ -12,6 +12,7 @@ use crate::embedder::PorqueEmbedder;
 use crate::graphiti::{
     format_graph_context_markdown, maybe_spawn_ingest, messages_for_turn, GraphContextSource,
 };
+use crate::ideas::{fact_matches_unproven_idea, IdeaStore, PostgresIdeaStore};
 use crate::llm::{LlmClient, SystemOneClient};
 use crate::memory::{
     distill_should_persist, distill_turn_with_fallback, fact_is_near_duplicate,
@@ -63,6 +64,7 @@ pub struct TurnEngine {
     system_one: Option<SystemOneClient>,
     graph_context: Arc<dyn GraphContextSource>,
     feedback: Arc<FeedbackHandler>,
+    idea_store: Arc<dyn IdeaStore>,
 }
 
 pub(crate) fn tag_interaction(snapshot: &mut serde_json::Value, implicit: Option<&ImplicitSignal>) {
@@ -98,6 +100,8 @@ impl TurnEngine {
         feedback: Arc<FeedbackHandler>,
     ) -> Self {
         let system_one = SystemOneClient::from_config(&config);
+        let idea_store: Arc<dyn IdeaStore> =
+            Arc::new(PostgresIdeaStore::new(memory_store.pool().clone()));
         Self {
             config,
             turn_store,
@@ -110,7 +114,15 @@ impl TurnEngine {
             system_one,
             graph_context,
             feedback,
+            idea_store,
         }
+    }
+
+    /// Override the idea store (primarily for unit tests).
+    #[must_use]
+    pub fn with_idea_store(mut self, idea_store: Arc<dyn IdeaStore>) -> Self {
+        self.idea_store = idea_store;
+        self
     }
 
     pub async fn create_session(
@@ -733,6 +745,23 @@ impl TurnEngine {
         turn: &TurnRecord,
         fact: &DistilledFact,
     ) -> Result<(), PorqueError> {
+        if fact_matches_any_unproven_idea(
+            self.idea_store.as_ref(),
+            self.embedder.as_ref(),
+            self.system_one.as_ref(),
+            scope,
+            fact,
+        )
+        .await
+        {
+            tracing::info!(
+                turn_id = %turn.id,
+                scope = %scope.as_db_key(),
+                "distill: skipped fact closely matching an unproven idea"
+            );
+            return Ok(());
+        }
+
         let domain = fact.domain.clone().unwrap_or_else(|| "general".to_string());
 
         if let Some(existing) = self
@@ -916,12 +945,140 @@ impl TurnEngine {
     }
 }
 
+pub(crate) async fn fact_matches_any_unproven_idea(
+    idea_store: &dyn IdeaStore,
+    embedder: &dyn PorqueEmbedder,
+    system_one: Option<&SystemOneClient>,
+    scope: &AgentScope,
+    fact: &DistilledFact,
+) -> bool {
+    let mut scopes_to_check = vec![scope.clone()];
+    match scope {
+        AgentScope::Owner => scopes_to_check.push(AgentScope::Chief),
+        AgentScope::Chief => scopes_to_check.push(AgentScope::Owner),
+        AgentScope::Bot(_) => {}
+    }
+
+    let mut unproven = Vec::new();
+    for check_scope in &scopes_to_check {
+        if let Ok(rows) = idea_store.list_unproven_ideas(check_scope, 64).await {
+            unproven.extend(rows);
+        }
+    }
+    if unproven.is_empty() {
+        return false;
+    }
+
+    let fact_vec = match embedder.embed(&fact.content).await {
+        Ok(v) if !v.is_empty() && v.iter().any(|&x| x != 0.0) => Some(v),
+        _ => None,
+    };
+
+    if fact_matches_unproven_idea(&fact.content, fact_vec.as_deref(), &unproven).is_some() {
+        return true;
+    }
+
+    for idea in &unproven {
+        let idea_text = format!("{} {}", idea.claim, idea.mechanism);
+        if lexical_overlap(&fact.content, &idea_text) >= 0.25
+            && fact_is_near_duplicate(system_one, fact, &idea_text).await
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use uuid::Uuid;
 
-    use super::{session_goals_cache_key, session_hint_cache_key, session_profile_cache_key};
+    use super::{
+        fact_matches_any_unproven_idea, session_goals_cache_key, session_hint_cache_key,
+        session_profile_cache_key,
+    };
+    use crate::embedder::LexicalNoopEmbedder;
+    use crate::ideas::{
+        IdeaStatus, IdeaStore, IdeaTestStatus, IdeaUserOutcome, InMemoryIdeaStore, NewIdeaRecord,
+    };
+    use crate::memory::DistilledFact;
     use crate::scope::{AgentId, AgentScope};
+
+    #[tokio::test]
+    async fn persist_fact_wall_skips_unproven_ideas_across_owner_and_chief_until_confirmed() {
+        let store = InMemoryIdeaStore::new();
+        let run = store
+            .create_run(&AgentScope::Owner, "caching")
+            .await
+            .unwrap();
+        let idea = store
+            .insert_idea(
+                &AgentScope::Owner,
+                NewIdeaRecord {
+                    run_id: run.id,
+                    claim: "Count-min sketch pruning reduces redundant search rounds".into(),
+                    mechanism: "Maintain a count-min sketch of visited concepts".into(),
+                    is_wild: false,
+                    is_code: false,
+                    novelty_rationale: "novel".into(),
+                    sources: vec![],
+                    closest_match: None,
+                    status: IdeaStatus::Selected,
+                    rejection_reason: None,
+                    test_status: IdeaTestStatus::UserTestProvided,
+                    evidence: "run benchmark".into(),
+                    embedding: vec![1.0, 0.0, 0.0, 0.0],
+                },
+            )
+            .await
+            .unwrap();
+
+        let embedder = LexicalNoopEmbedder::new(4);
+        let chief_fact = DistilledFact {
+            content: "Count-min sketch pruning reduces redundant search rounds".into(),
+            summary: None,
+            domain: Some("search".into()),
+            confidence: 0.7,
+            importance: 0.6,
+        };
+
+        // Chief reply echoing an unproven Owner idea must be blocked from memory facts.
+        assert!(
+            fact_matches_any_unproven_idea(
+                &store,
+                &embedder,
+                None,
+                &AgentScope::Chief,
+                &chief_fact
+            )
+            .await
+        );
+
+        // Bots do not read Owner ideas.
+        let bot = AgentScope::Bot(AgentId::new("scout-1").unwrap());
+        assert!(!fact_matches_any_unproven_idea(&store, &embedder, None, &bot, &chief_fact).await);
+
+        // Once the user confirms the idea, it is no longer unproven.
+        store
+            .record_outcome(
+                &AgentScope::Owner,
+                idea.id,
+                IdeaUserOutcome::Confirmed,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !fact_matches_any_unproven_idea(
+                &store,
+                &embedder,
+                None,
+                &AgentScope::Chief,
+                &chief_fact
+            )
+            .await
+        );
+    }
 
     #[test]
     fn redis_cache_keys_are_scoped_disjoint_and_lack_double_porque_prefix() {

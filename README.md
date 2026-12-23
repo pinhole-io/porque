@@ -18,6 +18,7 @@ Standalone personal intelligence system: durable memory, turn harness, HTTP API,
 | Consolidation | Implemented — nightly/weekly jobs, profile candidates, restructuring metrics |
 | Training outbox | Implemented — Postgres outbox; optional ClickHouse drainer (`clickhouse` feature) |
 | Artifacts | Implemented — Postgres metadata + content, HTTP CRUD |
+| Ideas engine | Implemented — `idea_runs` / `ideas` tables, bounded round loop, prior-work filter, fact wall |
 
 ## Crate layout
 
@@ -32,6 +33,7 @@ porque/
     personality/          # mode detection, PromptHarness
     llm/                  # superglue wrapper
     consolidation/        # scheduler, pattern extract, restructuring
+    ideas/                # types, seams, engine, novelty filter, cross-scope slices, store
     artifacts/            # artifact store
     training/             # outbox, eval, optional ClickHouse
     audit/                # audit events
@@ -124,6 +126,24 @@ In-process turns without HTTP:
 let state = AppState::build(config).await?;
 let response = state.turn_engine.process_turn(session_id, request).await?;
 ```
+
+## Ideas engine
+
+`AppState::ideas_engine` creates an `IdeasEngine` from host-supplied `IdeaResearcher` and `IdeaTester` trait implementations. Porque holds no browser and no sandbox.
+
+1. Run 3 blind drafts on the topic to build the obvious list.
+2. Run 3 separate research passes (topic, analogous domains, failed approaches) and draft one idea set per pass.
+3. Run 1 memory draft using related, contested, and distant memories.
+4. Drop obvious, repeated, past-failed, or untestable drafts.
+5. Check prior work for each remaining idea, keep closest links, and reject duplicates.
+6. Test code ideas in the host sandbox and repeat up to 3 rounds, returning 3 to 5 ideas.
+
+**Safety boundaries:**
+
+- Cross-scope memory reads run only inside `ideas::slices` when `Owner` or `Chief` starts the run. Bot runs read only that bot's scope.
+- Unproven ideas stay in Postgres (`idea_runs` and `ideas`), never in Qdrant, and `persist_distilled_fact` skips facts that closely match unproven ideas.
+- Real embeddings are required. `PORQUE_EMBEDDER=lexical` stops an ideas run with an error.
+- Startup marks active runs as `interrupted`.
 
 ## Cargo features
 
