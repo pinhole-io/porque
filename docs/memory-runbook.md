@@ -121,7 +121,7 @@ Implemented on `PostgresMemoryStore` / `PorqueMemoryStore`:
 
 When `enqueue_index = true` on writes, Postgres records a `memory_index_outbox` row (`upsert` / `delete`).
 
-[`drain_memory_outbox`](../src/storage/outbox.rs) reads pending rows **up to batch size**, invokes a
+[`drain_memory_outbox`](../src/storage/outbox/mod.rs) reads pending rows **up to batch size**, invokes a
 concrete `MemoryVectorIndex` only when `is_real_index` is **true**, and clears
 processed rows via `processed_at`.
 
@@ -170,7 +170,7 @@ sqlx migrate run --source porque/migrations
 
 ## Indexed payload normalization
 
-When `enqueue_index = true`, `PostgresMemoryStore` runs [`finalize_memory_qdrant_payload`](../src/storage/index_payload.rs) before enqueuing the outbox row. The JSON object must contain an **`embedding`** array of numbers (also consumed by [`drain_memory_outbox`](../src/storage/outbox.rs)). Canonical keys added when missing:
+When `enqueue_index = true`, `PostgresMemoryStore` runs [`finalize_memory_qdrant_payload`](../src/storage/index_payload.rs) before enqueuing the outbox row. The JSON object must contain an **`embedding`** array of numbers (also consumed by [`drain_memory_outbox`](../src/storage/outbox/mod.rs)). Canonical keys added when missing:
 
 - `source_kind` (`memory`), `source_id`, `memory_type`
 - `embedding_model_id` / `embedding_model_version` (`unspecified` if absent)
@@ -181,7 +181,7 @@ Additional caller fields remain merged for Qdrant payload mirroring.
 
 [`RedisWarmBlobCache`](../src/storage/redis_cache.rs) and [`LocalWarmBlobCache`](../src/storage/noop_warm_blob.rs) implement [`WarmPathBlobCache`](../src/storage/traits.rs) using keys `porque:warm:{key}` for opaque JSON blobs (profile snapshots, goal bundles, session working-memory DTOs). Redis respects TTL; the in-memory cache ignores TTL semantics.
 
-For retrieval wiring, pass implementations through [`MemoryRetriever::with_warm`](../src/memory/retrieval.rs) and populate `RetrieveOpts::profile_cache_key` / `RetrieveOpts::goals_cache_key` so profile `UserProfileVersion` JSON and `{ "goals": [...] }` bundles can bypass Postgres on hits while still enforcing write-through freshness when the cache misses.
+For retrieval wiring, pass implementations through [`MemoryRetriever::with_warm`](../src/memory/retrieval/mod.rs) and populate `RetrieveOpts::profile_cache_key` / `RetrieveOpts::goals_cache_key` so profile `UserProfileVersion` JSON and `{ "goals": [...] }` bundles can bypass Postgres on hits while still enforcing write-through freshness when the cache misses.
 
 ## Retention suggestions
 

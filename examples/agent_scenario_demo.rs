@@ -1,4 +1,4 @@
-//! Thin binary wrapper around [`porque::scenario_harness`] (see `src/scenario_harness.rs`).
+//! Thin binary wrapper around [`porque::scenario_harness`] (see `src/scenario_harness/mod.rs`).
 //!
 //! ```text
 //! export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/porque

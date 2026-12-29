@@ -28,7 +28,7 @@ Preserve this ordering unless ADR/docs explicitly change it.
 
 ## Tests
 
-- `tests/integration_memory.rs` and similar need Docker Postgres/Qdrant.
+- `tests/integration_memory/main.rs` and similar need Docker Postgres/Qdrant.
 - Default `#[ignore]` — run with explicit flags when infra is up.
 
 ## Reinforcement
