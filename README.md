@@ -4,6 +4,8 @@ Standalone personal intelligence system: durable memory, turn harness, HTTP API,
 
 **MSRV:** Rust 1.100.1 (`rust-toolchain.toml` pins the channel)
 
+Writing: [Do not let the memory system become an agent runner](https://blog.nyoung.dev/posts/memory-is-not-an-agent-runner/) · [An unproven idea is not a memory you retrieve later](https://blog.nyoung.dev/posts/an-unproven-idea-is-not-a-memory/) · [Agent memory is mostly a pile of small judgment calls](https://blog.nyoung.dev/posts/memory-is-a-pile-of-small-judgments/)
+
 ## What ships today
 
 | Layer | Status |
