@@ -1,11 +1,11 @@
 use super::*;
 
 impl IdeasEngine {
-    pub(super) async fn judge_prior_work(
+    pub(super) async fn judge_prior_work_detached(
         &self,
-        ctx: &mut RunContext,
         cand: &DraftCandidate,
         prior: &PriorWorkCheck,
+        decomposition: &IdeaDecomposition,
     ) -> Result<PriorWorkVerdict, IdeaError> {
         let sys = format!(
             "{UNTRUSTED_DATA_SYSTEM_NOTE}\n\
@@ -32,13 +32,13 @@ impl IdeasEngine {
             })
             .collect();
         let user = format!(
-            "Candidate claim: {}\nCandidate mechanism: {}\n\n\
+            "Candidate claim: {}\nCandidate mechanism: {}\n{}\n\n\
              <untrusted_data source=\"prior_work\">\n{}\n</untrusted_data>",
             cand.claim,
             cand.mechanism,
+            decomposition.to_untrusted_prompt_block(),
             serde_json::to_string_pretty(&matches_json).unwrap_or_default()
         );
-        ctx.counts.model_calls += 1;
         let raw = self.model.complete(&sys, &user).await?;
         Ok(parse_prior_work_verdict(&raw, prior, cand))
     }
@@ -107,6 +107,8 @@ impl IdeasEngine {
                     obvious_list: ctx.obvious_list.clone(),
                     search_queries: ctx.search_queries.clone(),
                     incomplete_prior_work: ctx.incomplete_prior_work,
+                    decomposition: ctx.decomposition.clone(),
+                    sparks: ctx.sparks.clone(),
                     error_message,
                     completed,
                 },

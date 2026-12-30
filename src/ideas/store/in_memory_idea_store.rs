@@ -32,6 +32,8 @@ impl IdeaStore for InMemoryIdeaStore {
             obvious_list: Vec::new(),
             search_queries: Vec::new(),
             incomplete_prior_work: false,
+            decomposition: crate::ideas::types::IdeaDecomposition::default(),
+            sparks: Vec::new(),
             error_message: None,
             created_at: now,
             updated_at: now,
@@ -102,6 +104,8 @@ impl IdeaStore for InMemoryIdeaStore {
         run.obvious_list = progress.obvious_list;
         run.search_queries = progress.search_queries;
         run.incomplete_prior_work = progress.incomplete_prior_work;
+        run.decomposition = progress.decomposition;
+        run.sparks = progress.sparks;
         run.error_message = progress.error_message;
         run.updated_at = Utc::now();
         if progress.completed && run.completed_at.is_none() {

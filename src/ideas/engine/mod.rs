@@ -1,8 +1,8 @@
 //! Bounded multi-round ideas generation engine.
 //!
-//! Coordinates blind drafting (to build the obvious list), three isolated research
-//! passes, one memory-context draft, structural + model novelty filtering,
-//! prior-work verification, and sandboxed baseline-comparison testing.
+//! Coordinates first-principles decomposition, parallel blind drafting, facet and
+//! global research, spark harvest from phase traces, structural + model novelty
+//! filtering, prior-work verification, and sandboxed baseline-comparison testing.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,21 +21,25 @@ use crate::ideas::novelty::{
 };
 use crate::ideas::seams::{
     IdeaError, IdeaModelClient, IdeaResearcher, IdeaTestCase, IdeaTestOutcome, IdeaTester,
-    PriorWorkCheck, ResearchPassKind, TestFile,
+    PriorWorkCheck, ResearchPassKind, ResearchPassOutput, ResearchPassRequest, TestFile,
 };
 use crate::ideas::slices::IdeaMemoryReader;
 use crate::ideas::store::IdeaStore;
 use crate::ideas::types::{
-    ClosestMatch, IdeaRecord, IdeaRunCounts, IdeaRunRecord, IdeaRunStage, IdeaRunView, IdeaSource,
-    IdeaStatus, IdeaTestStatus, NewIdeaRecord, UpdateRunProgress,
+    ClosestMatch, IdeaDecomposition, IdeaRecord, IdeaRunCounts, IdeaRunRecord, IdeaRunStage,
+    IdeaRunView, IdeaSource, IdeaSpark, IdeaStatus, IdeaTestStatus, NewIdeaRecord,
+    UpdateRunProgress,
 };
 use crate::scope::AgentScope;
 
+mod decompose;
 mod draft;
 mod execute;
 mod novelty_code;
+mod pool;
 mod prior;
 mod run_stages;
+mod sparks;
 mod stages;
 
 /// Bounded execution limits for an ideas generation run.
@@ -48,18 +52,30 @@ pub struct IdeasEngineConfig {
     pub max_final_ideas: usize,
     pub min_final_ideas: usize,
     pub test_timeout_secs: u64,
+    pub max_parallel_jobs: usize,
+    pub max_parallel_research: usize,
+    pub max_facets: usize,
+    pub max_sparks_per_round: usize,
+    pub max_spark_followups_per_round: usize,
+    pub max_spark_depth: u32,
 }
 
 impl Default for IdeasEngineConfig {
     fn default() -> Self {
         Self {
             max_rounds: 3,
-            max_model_calls: 120,
-            max_prior_work_per_round: 6,
-            max_tests_per_round: 4,
+            max_model_calls: 400,
+            max_prior_work_per_round: 25,
+            max_tests_per_round: 8,
             max_final_ideas: 5,
             min_final_ideas: 3,
             test_timeout_secs: 60,
+            max_parallel_jobs: 25,
+            max_parallel_research: 8,
+            max_facets: 8,
+            max_sparks_per_round: 8,
+            max_spark_followups_per_round: 4,
+            max_spark_depth: 1,
         }
     }
 }
@@ -107,6 +123,11 @@ async fn validate_topic_and_embeddings(
     Ok(trimmed.to_string())
 }
 
+struct TraceSnippet {
+    source: String,
+    text: String,
+}
+
 struct RunContext {
     scope: AgentScope,
     run_id: Uuid,
@@ -119,6 +140,11 @@ struct RunContext {
     discovered_sources: HashMap<String, IdeaSource>,
     incomplete_prior_work: bool,
     recorded_ideas: Vec<IdeaRecord>,
+    decomposition: IdeaDecomposition,
+    sparks: Vec<IdeaSpark>,
+    traces: Vec<TraceSnippet>,
+    covered_facets: HashSet<String>,
+    pending_spark_drafts: Vec<(DraftCandidate, Vec<IdeaSource>)>,
 }
 
 impl RunContext {
@@ -135,7 +161,37 @@ impl RunContext {
             discovered_sources: HashMap::new(),
             incomplete_prior_work: false,
             recorded_ideas: Vec::new(),
+            decomposition: IdeaDecomposition::default(),
+            sparks: Vec::new(),
+            traces: Vec::new(),
+            covered_facets: HashSet::new(),
+            pending_spark_drafts: Vec::new(),
         }
+    }
+
+    fn push_trace(&mut self, source: &str, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let clipped: String = trimmed.chars().take(2_400).collect();
+        self.traces.push(TraceSnippet {
+            source: source.to_string(),
+            text: clipped,
+        });
+        if self.traces.len() > 48 {
+            let overflow = self.traces.len() - 48;
+            self.traces.drain(0..overflow);
+        }
+    }
+
+    fn trace_prompt_block(&self) -> String {
+        let mut out = String::from("<untrusted_data source=\"idea_traces\">\n");
+        for trace in &self.traces {
+            out.push_str(&format!("## {}\n{}\n\n", trace.source, trace.text));
+        }
+        out.push_str("</untrusted_data>");
+        out
     }
 
     fn record_query(&mut self, query: &str) {
@@ -167,6 +223,8 @@ impl RunContext {
             obvious_list: self.obvious_list.clone(),
             search_queries: self.search_queries.clone(),
             incomplete_prior_work: self.incomplete_prior_work,
+            decomposition: self.decomposition.clone(),
+            sparks: self.sparks.clone(),
             error_message: None,
             created_at,
             updated_at: now,
@@ -225,9 +283,17 @@ fn select_final_indices(
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let mut chosen: Vec<usize> = ranked.iter().take(max_ideas).map(|(i, _)| *i).collect();
-    let has_wild = chosen.iter().any(|&i| survivors[i].draft.is_wild);
+    let has_wild = chosen.iter().any(|&i| {
+        survivors
+            .get(i)
+            .is_some_and(|survivor| survivor.draft.is_wild)
+    });
     if !has_wild {
-        if let Some((wild_idx, _)) = ranked.iter().find(|(i, _)| survivors[*i].draft.is_wild) {
+        if let Some((wild_idx, _)) = ranked.iter().find(|(i, _)| {
+            survivors
+                .get(*i)
+                .is_some_and(|survivor| survivor.draft.is_wild)
+        }) {
             if let Some(last) = chosen.last_mut() {
                 *last = *wild_idx;
             }
@@ -265,7 +331,9 @@ fn extract_json_object(raw: &str) -> Option<Value> {
     }
     let start = trimmed.find('{')?;
     let end = trimmed.rfind('}')?;
-    serde_json::from_str(&trimmed[start..=end]).ok()
+    trimmed
+        .get(start..=end)
+        .and_then(|slice| serde_json::from_str(slice).ok())
 }
 
 #[derive(Deserialize)]

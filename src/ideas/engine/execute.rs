@@ -6,7 +6,7 @@ impl IdeasEngine {
         &self,
         scope: &AgentScope,
         topic: &str,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<IdeaRunView, IdeaError> {
         let topic = validate_topic_and_embeddings(topic, self.embedder.as_ref()).await?;
         let run = self.store.create_run(scope, &topic).await?;
@@ -27,7 +27,7 @@ impl IdeasEngine {
         let cancel_task = Arc::clone(&cancel);
         let handle = tokio::spawn(async move {
             engine
-                .execute_run(&scope, run_clone, Some(cancel_task.as_ref()))
+                .execute_run(&scope, run_clone, Some(cancel_task))
                 .await
         });
         Ok(SpawnedIdeaRun {
@@ -42,7 +42,7 @@ impl IdeasEngine {
         &self,
         scope: &AgentScope,
         run: IdeaRunRecord,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<IdeaRunView, IdeaError> {
         let run_id = run.id;
         let topic = run.topic.clone();

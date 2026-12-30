@@ -1,26 +1,36 @@
 use super::*;
 
+pub(super) struct ResearchDraftInput<'a> {
+    pub topic: &'a str,
+    pub decomposition_block: &'a str,
+    pub pass: ResearchPassKind,
+    pub notes: &'a str,
+    pub sources: &'a [IdeaSource],
+    pub obvious_list: &'a [String],
+    pub round_feedback: &'a str,
+}
+
 impl IdeasEngine {
     pub(super) async fn call_blind_draft(
         &self,
-        ctx: &mut RunContext,
+        topic: &str,
+        decomposition_block: &str,
         angle: &str,
     ) -> Result<Vec<DraftCandidate>, IdeaError> {
         let sys = "You generate novel technical or research ideas from a topic alone. \
                    Return JSON only: {\"ideas\":[{\"claim\":\"...\",\"mechanism\":\"...\",\
                    \"falsification_test\":\"...\",\"is_wild\":false,\"is_code\":false}]}";
         let user = format!(
-            "Topic: {}\nAngle: {angle}\nPropose 2 distinct concrete ideas.",
-            ctx.topic
+            "Topic: {topic}\nAngle: {angle}\n{decomposition_block}\nPropose 2 distinct concrete ideas."
         );
-        ctx.counts.model_calls += 1;
         let raw = self.model.complete(sys, &user).await?;
         Ok(parse_drafts_json(&raw, "blind", &[]))
     }
 
     pub(super) async fn call_memory_draft(
         &self,
-        ctx: &mut RunContext,
+        topic: &str,
+        decomposition_block: &str,
         memory_block: &str,
     ) -> Result<Vec<DraftCandidate>, IdeaError> {
         let sys = format!(
@@ -30,22 +40,25 @@ impl IdeasEngine {
              \"falsification_test\":\"...\",\"is_wild\":false,\"is_code\":false}}]}}"
         );
         let user = format!(
-            "Topic: {}\n\n{}\n\nPropose 1 to 2 grounded ideas connecting this topic to the context above.",
-            ctx.topic, memory_block
+            "Topic: {topic}\n{decomposition_block}\n\n{memory_block}\n\nPropose 1 to 2 grounded ideas connecting this topic to the context above."
         );
-        ctx.counts.model_calls += 1;
         let raw = self.model.complete(&sys, &user).await?;
         Ok(parse_drafts_json(&raw, "memory", &[]))
     }
 
     pub(super) async fn call_research_draft(
         &self,
-        ctx: &mut RunContext,
-        pass: ResearchPassKind,
-        notes: &str,
-        sources: &[IdeaSource],
-        round_feedback: &str,
+        input: ResearchDraftInput<'_>,
     ) -> Result<Vec<DraftCandidate>, IdeaError> {
+        let ResearchDraftInput {
+            topic,
+            decomposition_block,
+            pass,
+            notes,
+            sources,
+            obvious_list,
+            round_feedback,
+        } = input;
         let sys = format!(
             "{UNTRUSTED_DATA_SYSTEM_NOTE}\n\
              Propose concrete, falsifiable ideas grounded in the research notes. \
@@ -60,10 +73,10 @@ impl IdeasEngine {
             .map(|s| format!("- {} ({})", s.title, s.url))
             .collect::<Vec<_>>()
             .join("\n");
-        let obvious = if ctx.obvious_list.is_empty() {
+        let obvious = if obvious_list.is_empty() {
             "none".to_string()
         } else {
-            ctx.obvious_list.join("; ")
+            obvious_list.join("; ")
         };
         let feedback = if round_feedback.trim().is_empty() {
             "none".to_string()
@@ -71,15 +84,14 @@ impl IdeasEngine {
             round_feedback.to_string()
         };
         let user = format!(
-            "Topic: {}\nResearch pass: {}\nObvious ideas to avoid: {obvious}\n\
+            "Topic: {topic}\nResearch pass: {}\n{decomposition_block}\n\
+             Obvious ideas to avoid: {obvious}\n\
              Previous round rejections:\n{feedback}\n\n\
              Available grounded sources:\n{source_lines}\n\n\
              <untrusted_data source=\"research_pass\">\n{notes}\n</untrusted_data>\n\n\
              Propose 2 concrete ideas (at least one practical; optionally one wild idea).",
-            ctx.topic,
             pass.as_str()
         );
-        ctx.counts.model_calls += 1;
         let raw = self.model.complete(&sys, &user).await?;
         let urls: Vec<String> = sources.iter().map(|s| s.url.clone()).collect();
         Ok(parse_drafts_json(&raw, pass.as_str(), &urls))

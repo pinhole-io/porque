@@ -72,6 +72,55 @@ pub struct ResearchPassOutput {
     pub sources: Vec<IdeaSource>,
 }
 
+/// One research job, optionally scoped to a decomposed facet or spark follow-up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResearchPassRequest {
+    pub pass: ResearchPassKind,
+    pub topic: String,
+    pub facet_id: Option<String>,
+    pub facet_question: Option<String>,
+    pub spark_query: Option<String>,
+    pub round: u32,
+    pub prior_notes: String,
+}
+
+impl ResearchPassRequest {
+    /// Global pass on the original topic.
+    #[must_use]
+    pub fn global(
+        pass: ResearchPassKind,
+        topic: impl Into<String>,
+        round: u32,
+        prior_notes: impl Into<String>,
+    ) -> Self {
+        Self {
+            pass,
+            topic: topic.into(),
+            facet_id: None,
+            facet_question: None,
+            spark_query: None,
+            round,
+            prior_notes: prior_notes.into(),
+        }
+    }
+
+    /// Query text the host should search: spark, then facet, then topic.
+    #[must_use]
+    pub fn search_topic(&self) -> &str {
+        self.spark_query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.facet_question
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| self.topic.trim())
+    }
+}
+
 /// One prior-work candidate returned by the host researcher.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PriorWorkCandidate {
@@ -100,10 +149,7 @@ pub struct PriorWorkCheck {
 pub trait IdeaResearcher: Send + Sync {
     async fn research_pass(
         &self,
-        pass: ResearchPassKind,
-        topic: &str,
-        round: u32,
-        prior_notes: &str,
+        request: &ResearchPassRequest,
     ) -> Result<ResearchPassOutput, IdeaError>;
 
     async fn check_prior_work(
@@ -179,6 +225,9 @@ impl IdeaModelClient for crate::llm::LlmClient {
 pub struct RecordedResearchCall {
     pub pass: ResearchPassKind,
     pub topic: String,
+    pub facet_id: Option<String>,
+    pub facet_question: Option<String>,
+    pub spark_query: Option<String>,
     pub round: u32,
 }
 
@@ -244,18 +293,18 @@ impl ScriptedResearcher {
 impl IdeaResearcher for ScriptedResearcher {
     async fn research_pass(
         &self,
-        pass: ResearchPassKind,
-        topic: &str,
-        round: u32,
-        _prior_notes: &str,
+        request: &ResearchPassRequest,
     ) -> Result<ResearchPassOutput, IdeaError> {
         self.recorded_passes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(RecordedResearchCall {
-                pass,
-                topic: topic.to_string(),
-                round,
+                pass: request.pass,
+                topic: request.topic.clone(),
+                facet_id: request.facet_id.clone(),
+                facet_question: request.facet_question.clone(),
+                spark_query: request.spark_query.clone(),
+                round: request.round,
             });
         if let Some(next) = self
             .pass_results
@@ -268,12 +317,18 @@ impl IdeaResearcher for ScriptedResearcher {
         if let Some(def) = &self.default_pass {
             return Ok(def.clone());
         }
+        let search = request.search_topic();
+        let slug = request
+            .facet_id
+            .as_deref()
+            .or(request.spark_query.as_deref())
+            .unwrap_or(request.pass.as_str());
         Ok(ResearchPassOutput {
-            query: format!("{topic} ({})", pass.as_str()),
-            notes: format!("Findings for {topic} via {}", pass.as_str()),
+            query: format!("{search} ({})", request.pass.as_str()),
+            notes: format!("Findings for {search} via {}", request.pass.as_str()),
             sources: vec![IdeaSource {
-                title: format!("Source {}", pass.as_str()),
-                url: format!("https://example.org/{}", pass.as_str()),
+                title: format!("Source {}", request.pass.as_str()),
+                url: format!("https://example.org/{slug}"),
                 source: "web".to_string(),
             }],
         })
@@ -452,7 +507,12 @@ mod tests {
     async fn scripted_fakes_record_calls_and_return_scripted_outputs() {
         let researcher = ScriptedResearcher::new();
         let pass = researcher
-            .research_pass(ResearchPassKind::AnalogousDomains, "caching", 1, "")
+            .research_pass(&ResearchPassRequest::global(
+                ResearchPassKind::AnalogousDomains,
+                "caching",
+                1,
+                "",
+            ))
             .await
             .unwrap();
         assert!(pass.query.contains("caching"));

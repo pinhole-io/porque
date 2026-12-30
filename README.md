@@ -133,9 +133,9 @@ let response = state.turn_engine.process_turn(session_id, request).await?;
 
 `AppState::ideas_engine` creates an `IdeasEngine` from host-supplied `IdeaResearcher` and `IdeaTester` trait implementations. Porque holds no browser and no sandbox.
 
-1. Run 3 blind drafts on the topic to build the obvious list.
-2. Run 3 separate research passes (topic, analogous domains, failed approaches) and draft one idea set per pass.
-3. Run 1 memory draft using related, contested, and distant memories.
+1. Decompose the topic from first principles into the real problem, constraints, assumptions, and independent facets.
+2. In parallel, run 3 blind drafts, 1 memory draft, 3 global research passes, and 1 research job per facet.
+3. Harvest surprising connections from every phase trace, then follow a spark only when a cheap novelty gate says it is remotely new.
 4. Drop obvious, repeated, past-failed, or untestable drafts.
 5. Check prior work for each remaining idea, keep closest links, and reject duplicates.
 6. Test code ideas in the host sandbox and repeat up to 3 rounds, returning 3 to 5 ideas.
@@ -152,9 +152,15 @@ let response = state.turn_engine.process_turn(session_id, request).await?;
 | Field | Default | Limit |
 | --- | --- | --- |
 | `max_rounds` | `3` | Maximum research and filter rounds per run |
-| `max_model_calls` | `120` | Model call budget per run |
-| `max_prior_work_per_round` | `6` | Candidates sent to prior-work check per round |
-| `max_tests_per_round` | `4` | Code candidates tested per round |
+| `max_model_calls` | `400` | Model call budget per run |
+| `max_prior_work_per_round` | `25` | Candidates sent to prior-work check per round |
+| `max_tests_per_round` | `8` | Code candidates tested per round |
+| `max_parallel_jobs` | `25` | In-flight drafts, embeddings, prior-work, and tests |
+| `max_parallel_research` | `8` | In-flight Charlotte research graphs |
+| `max_facets` | `8` | Decomposition facets researched in parallel |
+| `max_sparks_per_round` | `8` | Harvested cross-trace connections per round |
+| `max_spark_followups_per_round` | `4` | Extra research jobs for thin sparks |
+| `max_spark_depth` | `1` | Follow-up hops from a spark investigation |
 | `min_final_ideas` | `3` | Minimum selected ideas target |
 | `max_final_ideas` | `5` | Maximum selected ideas per run |
 | `test_timeout_secs` | `60` | Per-test timeout in seconds |

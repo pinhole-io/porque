@@ -32,10 +32,15 @@ impl IdeasEngine {
             .collect::<Vec<_>>()
             .join("\n");
         let user = format!(
-            "Obvious list: {:?}\nPast ideas:\n{}\nCandidates:\n{}",
+            "Obvious list: {:?}\n{}\nPast ideas:\n{}\nCandidates:\n{}",
             ctx.obvious_list,
+            ctx.decomposition.to_untrusted_prompt_block(),
             past_summary,
             serde_json::to_string_pretty(&cand_json).unwrap_or_default()
+        );
+        ctx.push_trace(
+            "novelty_candidates",
+            &serde_json::to_string(&cand_json).unwrap_or_default(),
         );
         ctx.counts.model_calls += 1;
         let raw = self.model.complete(sys, &user).await?;
@@ -53,6 +58,7 @@ impl IdeasEngine {
                     reason.clone()
                 };
                 round_feedback.push_str(&format!("- Filtered ({msg}): {}\n", cand.claim));
+                ctx.push_trace("novelty_drop", &format!("{} ({msg})", cand.claim));
                 self.persist_rejected(
                     ctx,
                     &cand,
@@ -65,24 +71,21 @@ impl IdeasEngine {
                 )
                 .await?;
             } else {
+                let reason = decisions
+                    .get(&idx)
+                    .map(|(_, reason)| reason.as_str())
+                    .unwrap_or("kept by novelty filter");
+                ctx.push_trace("novelty_keep", &format!("{} ({reason})", cand.claim));
                 kept.push((cand, sources, emb));
             }
         }
         Ok(kept)
     }
 
-    pub(super) async fn run_code_test(
+    pub(super) async fn run_code_test_detached(
         &self,
-        ctx: &mut RunContext,
         cand: &DraftCandidate,
     ) -> Result<(IdeaTestStatus, String, Option<String>), IdeaError> {
-        if ctx.counts.model_calls >= self.config.max_model_calls {
-            return Ok((
-                IdeaTestStatus::UserTestProvided,
-                cand.falsification_test.clone(),
-                None,
-            ));
-        }
         let sys = "Write a minimal self-contained baseline vs idea comparison test using only \
                    standard tools/libraries available offline (no network access). \
                    Return JSON only: {\"files\":[{\"path\":\"test.py\",\"content\":\"...\"}],\
@@ -92,7 +95,6 @@ impl IdeasEngine {
             "Claim: {}\nMechanism: {}\nFalsification test: {}",
             cand.claim, cand.mechanism, cand.falsification_test
         );
-        ctx.counts.model_calls += 1;
         let raw = self.model.complete(sys, &user).await?;
         let Some(test_case) = parse_test_case(&raw, cand, self.config.test_timeout_secs) else {
             return Ok((
@@ -102,7 +104,6 @@ impl IdeasEngine {
             ));
         };
 
-        ctx.counts.tests_run += 1;
         match self.tester.run_test(&test_case).await? {
             IdeaTestOutcome::PassedAutomaticTest {
                 baseline_output,

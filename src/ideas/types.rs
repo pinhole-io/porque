@@ -9,6 +9,7 @@ use uuid::Uuid;
 #[serde(rename_all = "snake_case")]
 pub enum IdeaRunStage {
     Pending,
+    Decomposing,
     BlindDrafts,
     Research,
     MemoryDraft,
@@ -26,6 +27,7 @@ impl IdeaRunStage {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
+            Self::Decomposing => "decomposing",
             Self::BlindDrafts => "blind_drafts",
             Self::Research => "research",
             Self::MemoryDraft => "memory_draft",
@@ -43,6 +45,7 @@ impl IdeaRunStage {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "pending" => Some(Self::Pending),
+            "decomposing" => Some(Self::Decomposing),
             "blind_drafts" => Some(Self::BlindDrafts),
             "research" => Some(Self::Research),
             "memory_draft" => Some(Self::MemoryDraft),
@@ -190,6 +193,119 @@ pub struct IdeaSource {
     pub source: String,
 }
 
+/// One independent subproblem produced by first-principles decomposition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeaFacet {
+    pub id: String,
+    pub question: String,
+    #[serde(default)]
+    pub why_it_matters: String,
+}
+
+/// First-principles breakdown of an ideas topic.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeaDecomposition {
+    #[serde(default)]
+    pub problem: String,
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    #[serde(default)]
+    pub assumptions: Vec<String>,
+    #[serde(default)]
+    pub facets: Vec<IdeaFacet>,
+    #[serde(default)]
+    pub success_criteria: Vec<String>,
+    #[serde(default)]
+    pub out_of_scope: Vec<String>,
+}
+
+impl IdeaDecomposition {
+    /// Fall back to a single facet covering the original topic.
+    #[must_use]
+    pub fn fallback(topic: &str) -> Self {
+        let topic = topic.trim();
+        Self {
+            problem: topic.to_string(),
+            facets: vec![IdeaFacet {
+                id: "topic".to_string(),
+                question: topic.to_string(),
+                why_it_matters: "original topic".to_string(),
+            }],
+            ..Self::default()
+        }
+    }
+
+    /// Keep at most `max_facets` facets, dropping empty questions first.
+    pub fn cap_facets(&mut self, max_facets: usize) {
+        self.facets
+            .retain(|facet| !facet.question.trim().is_empty());
+        let cap = max_facets.max(1);
+        if self.facets.len() > cap {
+            self.facets.truncate(cap);
+        }
+    }
+
+    /// Compact untrusted block for later draft, research, and filter prompts.
+    #[must_use]
+    pub fn to_untrusted_prompt_block(&self) -> String {
+        let mut out = String::from("<untrusted_data source=\"idea_decomposition\">\n");
+        if !self.problem.trim().is_empty() {
+            out.push_str(&format!("Problem: {}\n", self.problem.trim()));
+        }
+        push_labeled_list(&mut out, "Constraints", &self.constraints);
+        push_labeled_list(&mut out, "Assumptions to challenge", &self.assumptions);
+        if !self.facets.is_empty() {
+            out.push_str("Facets:\n");
+            for facet in &self.facets {
+                out.push_str(&format!(
+                    "- [{}] {} ({})\n",
+                    facet.id.trim(),
+                    facet.question.trim(),
+                    facet.why_it_matters.trim()
+                ));
+            }
+        }
+        push_labeled_list(&mut out, "Success criteria", &self.success_criteria);
+        push_labeled_list(&mut out, "Out of scope", &self.out_of_scope);
+        out.push_str("</untrusted_data>");
+        out
+    }
+}
+
+fn push_labeled_list(out: &mut String, label: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    out.push_str(label);
+    out.push_str(":\n");
+    for item in items {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() {
+            out.push_str(&format!("- {trimmed}\n"));
+        }
+    }
+}
+
+/// Candidate connection harvested from a phase trace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeaSpark {
+    pub claim: String,
+    #[serde(default)]
+    pub mechanism: String,
+    #[serde(default)]
+    pub connection: String,
+    #[serde(default)]
+    pub origin_trace: String,
+    #[serde(default)]
+    pub falsification_test: String,
+    #[serde(default)]
+    pub kept: bool,
+    #[serde(default)]
+    pub drop_reason: Option<String>,
+    #[serde(default)]
+    pub investigated: bool,
+}
+
 /// Closest existing work found during prior-work verification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClosestMatch {
@@ -222,6 +338,10 @@ pub struct IdeaRunRecord {
     pub obvious_list: Vec<String>,
     pub search_queries: Vec<String>,
     pub incomplete_prior_work: bool,
+    #[serde(default)]
+    pub decomposition: IdeaDecomposition,
+    #[serde(default)]
+    pub sparks: Vec<IdeaSpark>,
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -279,6 +399,8 @@ pub struct UpdateRunProgress {
     pub obvious_list: Vec<String>,
     pub search_queries: Vec<String>,
     pub incomplete_prior_work: bool,
+    pub decomposition: IdeaDecomposition,
+    pub sparks: Vec<IdeaSpark>,
     pub error_message: Option<String>,
     pub completed: bool,
 }

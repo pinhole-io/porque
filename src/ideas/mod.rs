@@ -15,7 +15,7 @@ pub use novelty::{
 pub use seams::{
     IdeaError, IdeaModelClient, IdeaResearcher, IdeaTestCase, IdeaTestOutcome, IdeaTester,
     PriorWorkCandidate, PriorWorkCheck, RecordedResearchCall, ResearchPassKind, ResearchPassOutput,
-    ScriptedModelClient, ScriptedResearcher, ScriptedTester, TestFile,
+    ResearchPassRequest, ScriptedModelClient, ScriptedResearcher, ScriptedTester, TestFile,
 };
 pub use slices::{
     caller_allows_cross_scope, IdeaMemoryReader, IdeaMemorySlices, InMemoryIdeaMemoryReader,
@@ -23,6 +23,7 @@ pub use slices::{
 };
 pub use store::{IdeaStore, InMemoryIdeaStore, PostgresIdeaStore};
 pub use types::{
-    ClosestMatch, IdeaRecord, IdeaRunCounts, IdeaRunRecord, IdeaRunStage, IdeaRunView, IdeaSource,
-    IdeaStatus, IdeaTestStatus, IdeaUserOutcome, NewIdeaRecord, UpdateRunProgress,
+    ClosestMatch, IdeaDecomposition, IdeaFacet, IdeaRecord, IdeaRunCounts, IdeaRunRecord,
+    IdeaRunStage, IdeaRunView, IdeaSource, IdeaSpark, IdeaStatus, IdeaTestStatus, IdeaUserOutcome,
+    NewIdeaRecord, UpdateRunProgress,
 };

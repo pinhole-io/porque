@@ -21,6 +21,8 @@ async fn in_memory_store_enforces_scope_isolation_and_restart_interruption() {
                 obvious_list: vec![],
                 search_queries: vec![],
                 incomplete_prior_work: false,
+                decomposition: crate::ideas::types::IdeaDecomposition::default(),
+                sparks: Vec::new(),
                 error_message: None,
                 completed: false,
             },

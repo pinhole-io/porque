@@ -11,8 +11,9 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use crate::ideas::types::{
-    ClosestMatch, IdeaRecord, IdeaRunCounts, IdeaRunRecord, IdeaRunStage, IdeaSource, IdeaStatus,
-    IdeaTestStatus, IdeaUserOutcome, NewIdeaRecord, UpdateRunProgress,
+    ClosestMatch, IdeaDecomposition, IdeaRecord, IdeaRunCounts, IdeaRunRecord, IdeaRunStage,
+    IdeaSource, IdeaSpark, IdeaStatus, IdeaTestStatus, IdeaUserOutcome, NewIdeaRecord,
+    UpdateRunProgress,
 };
 use crate::scope::AgentScope;
 use crate::PorqueMemoryError;
@@ -115,6 +116,8 @@ struct IdeaRunSqlRow {
     obvious_list: serde_json::Value,
     search_queries: serde_json::Value,
     incomplete_prior_work: bool,
+    decomposition: serde_json::Value,
+    sparks: serde_json::Value,
     error_message: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
@@ -128,6 +131,9 @@ impl IdeaRunSqlRow {
         })?;
         let obvious_list: Vec<String> = serde_json::from_value(self.obvious_list)?;
         let search_queries: Vec<String> = serde_json::from_value(self.search_queries)?;
+        let decomposition: IdeaDecomposition =
+            serde_json::from_value(self.decomposition).unwrap_or_default();
+        let sparks: Vec<IdeaSpark> = serde_json::from_value(self.sparks).unwrap_or_default();
         Ok(IdeaRunRecord {
             id: self.id,
             agent_id: self.agent_id,
@@ -144,6 +150,8 @@ impl IdeaRunSqlRow {
             obvious_list,
             search_queries,
             incomplete_prior_work: self.incomplete_prior_work,
+            decomposition,
+            sparks,
             error_message: self.error_message,
             created_at: self.created_at,
             updated_at: self.updated_at,

@@ -14,8 +14,8 @@ impl IdeaStore for PostgresIdeaStore {
                VALUES ($1, $2, $3, 'pending')
                RETURNING id, agent_id, topic, stage, rounds_completed, model_calls,
                          drafts_generated, filtered_out, prior_work_rejected, tests_run,
-                         obvious_list, search_queries, incomplete_prior_work, error_message,
-                         created_at, updated_at, completed_at"#,
+                         obvious_list, search_queries, incomplete_prior_work, decomposition,
+                         sparks, error_message, created_at, updated_at, completed_at"#,
         )
         .bind(id)
         .bind(agent_key.as_ref())
@@ -34,8 +34,8 @@ impl IdeaStore for PostgresIdeaStore {
         let row = sqlx::query_as::<_, IdeaRunSqlRow>(
             r#"SELECT id, agent_id, topic, stage, rounds_completed, model_calls,
                       drafts_generated, filtered_out, prior_work_rejected, tests_run,
-                      obvious_list, search_queries, incomplete_prior_work, error_message,
-                      created_at, updated_at, completed_at
+                      obvious_list, search_queries, incomplete_prior_work, decomposition,
+                      sparks, error_message, created_at, updated_at, completed_at
                  FROM idea_runs
                 WHERE id = $1 AND agent_id = $2"#,
         )
@@ -58,8 +58,8 @@ impl IdeaStore for PostgresIdeaStore {
         let rows = sqlx::query_as::<_, IdeaRunSqlRow>(
             r#"SELECT id, agent_id, topic, stage, rounds_completed, model_calls,
                       drafts_generated, filtered_out, prior_work_rejected, tests_run,
-                      obvious_list, search_queries, incomplete_prior_work, error_message,
-                      created_at, updated_at, completed_at
+                      obvious_list, search_queries, incomplete_prior_work, decomposition,
+                      sparks, error_message, created_at, updated_at, completed_at
                  FROM idea_runs
                 WHERE agent_id = $1
                 ORDER BY created_at DESC
@@ -81,6 +81,8 @@ impl IdeaStore for PostgresIdeaStore {
         let agent_key = scope.as_db_key();
         let obvious_json = serde_json::to_value(&progress.obvious_list)?;
         let queries_json = serde_json::to_value(&progress.search_queries)?;
+        let decomposition_json = serde_json::to_value(&progress.decomposition)?;
+        let sparks_json = serde_json::to_value(&progress.sparks)?;
         let res = sqlx::query(
             r#"UPDATE idea_runs
                   SET stage = $3,
@@ -93,9 +95,11 @@ impl IdeaStore for PostgresIdeaStore {
                       obvious_list = $10,
                       search_queries = $11,
                       incomplete_prior_work = $12,
-                      error_message = $13,
+                      decomposition = $13,
+                      sparks = $14,
+                      error_message = $15,
                       updated_at = NOW(),
-                      completed_at = CASE WHEN $14 THEN COALESCE(completed_at, NOW()) ELSE completed_at END
+                      completed_at = CASE WHEN $16 THEN COALESCE(completed_at, NOW()) ELSE completed_at END
                 WHERE id = $1 AND agent_id = $2"#,
         )
         .bind(run_id)
@@ -110,6 +114,8 @@ impl IdeaStore for PostgresIdeaStore {
         .bind(obvious_json)
         .bind(queries_json)
         .bind(progress.incomplete_prior_work)
+        .bind(decomposition_json)
+        .bind(sparks_json)
         .bind(progress.error_message)
         .bind(progress.completed)
         .execute(&self.pool)

@@ -110,7 +110,7 @@ sqlx = { version = "0.9", default-features = false, features = [
 ] }
 superglue = { path = "../superglue", optional = true }
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["logging", "tls12"] }
 tower-http = { version = "0.6", optional = true, features = ["cors", "trace"] }
 tracing = "0.1"
@@ -118,7 +118,7 @@ tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 wiremock = "0.6"
 
 [lib]
