@@ -15,7 +15,7 @@ use crate::scope::{AgentId, AgentScope};
 async fn persist_fact_wall_skips_unproven_ideas_across_owner_and_chief_until_confirmed() {
     let store = InMemoryIdeaStore::new();
     let run = store
-        .create_run(&AgentScope::Owner, "caching")
+        .create_run(&AgentScope::Owner, "caching", None)
         .await
         .unwrap();
     let idea = store
@@ -35,6 +35,7 @@ async fn persist_fact_wall_skips_unproven_ideas_across_owner_and_chief_until_con
                 test_status: IdeaTestStatus::UserTestProvided,
                 evidence: "run benchmark".into(),
                 embedding: vec![1.0, 0.0, 0.0, 0.0],
+                parent_idea_id: None,
             },
         )
         .await

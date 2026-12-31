@@ -6,20 +6,22 @@ impl IdeaStore for PostgresIdeaStore {
         &self,
         scope: &AgentScope,
         topic: &str,
+        parent_idea_id: Option<Uuid>,
     ) -> Result<IdeaRunRecord, PorqueMemoryError> {
         let id = Uuid::new_v4();
         let agent_key = scope.as_db_key();
         let row = sqlx::query_as::<_, IdeaRunSqlRow>(
-            r#"INSERT INTO idea_runs (id, agent_id, topic, stage)
-               VALUES ($1, $2, $3, 'pending')
+            r#"INSERT INTO idea_runs (id, agent_id, topic, stage, parent_idea_id)
+               VALUES ($1, $2, $3, 'pending', $4)
                RETURNING id, agent_id, topic, stage, rounds_completed, model_calls,
                          drafts_generated, filtered_out, prior_work_rejected, tests_run,
                          obvious_list, search_queries, incomplete_prior_work, decomposition,
-                         sparks, error_message, created_at, updated_at, completed_at"#,
+                         sparks, parent_idea_id, error_message, created_at, updated_at, completed_at"#,
         )
         .bind(id)
         .bind(agent_key.as_ref())
         .bind(topic.trim())
+        .bind(parent_idea_id)
         .fetch_one(&self.pool)
         .await?;
         row.into_record()
@@ -35,7 +37,7 @@ impl IdeaStore for PostgresIdeaStore {
             r#"SELECT id, agent_id, topic, stage, rounds_completed, model_calls,
                       drafts_generated, filtered_out, prior_work_rejected, tests_run,
                       obvious_list, search_queries, incomplete_prior_work, decomposition,
-                      sparks, error_message, created_at, updated_at, completed_at
+                      sparks, parent_idea_id, error_message, created_at, updated_at, completed_at
                  FROM idea_runs
                 WHERE id = $1 AND agent_id = $2"#,
         )
@@ -59,7 +61,7 @@ impl IdeaStore for PostgresIdeaStore {
             r#"SELECT id, agent_id, topic, stage, rounds_completed, model_calls,
                       drafts_generated, filtered_out, prior_work_rejected, tests_run,
                       obvious_list, search_queries, incomplete_prior_work, decomposition,
-                      sparks, error_message, created_at, updated_at, completed_at
+                      sparks, parent_idea_id, error_message, created_at, updated_at, completed_at
                  FROM idea_runs
                 WHERE agent_id = $1
                 ORDER BY created_at DESC
@@ -161,13 +163,13 @@ impl IdeaStore for PostgresIdeaStore {
             r#"INSERT INTO ideas (
                    id, run_id, agent_id, claim, mechanism, is_wild, is_code,
                    novelty_rationale, sources, closest_match, status, rejection_reason,
-                   test_status, evidence, embedding
+                   test_status, evidence, embedding, parent_idea_id
                )
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
                RETURNING id, run_id, agent_id, claim, mechanism, is_wild, is_code,
                          novelty_rationale, sources, closest_match, status, rejection_reason,
                          test_status, evidence, embedding, user_outcome, outcome_note,
-                         created_at, updated_at"#,
+                         parent_idea_id, created_at, updated_at"#,
         )
         .bind(id)
         .bind(idea.run_id)
@@ -184,6 +186,7 @@ impl IdeaStore for PostgresIdeaStore {
         .bind(idea.test_status.as_str())
         .bind(idea.evidence)
         .bind(embedding_f64.as_slice())
+        .bind(idea.parent_idea_id)
         .fetch_one(&self.pool)
         .await?;
         row.into_record()
@@ -199,7 +202,7 @@ impl IdeaStore for PostgresIdeaStore {
             r#"SELECT id, run_id, agent_id, claim, mechanism, is_wild, is_code,
                       novelty_rationale, sources, closest_match, status, rejection_reason,
                       test_status, evidence, embedding, user_outcome, outcome_note,
-                      created_at, updated_at
+                      parent_idea_id, created_at, updated_at
                  FROM ideas
                 WHERE run_id = $1 AND agent_id = $2
                 ORDER BY created_at ASC"#,
@@ -224,7 +227,7 @@ impl IdeaStore for PostgresIdeaStore {
             r#"SELECT id, run_id, agent_id, claim, mechanism, is_wild, is_code,
                       novelty_rationale, sources, closest_match, status, rejection_reason,
                       test_status, evidence, embedding, user_outcome, outcome_note,
-                      created_at, updated_at
+                      parent_idea_id, created_at, updated_at
                  FROM ideas
                 WHERE agent_id = $1
                 ORDER BY created_at DESC
@@ -250,7 +253,7 @@ impl IdeaStore for PostgresIdeaStore {
             r#"SELECT id, run_id, agent_id, claim, mechanism, is_wild, is_code,
                       novelty_rationale, sources, closest_match, status, rejection_reason,
                       test_status, evidence, embedding, user_outcome, outcome_note,
-                      created_at, updated_at
+                      parent_idea_id, created_at, updated_at
                  FROM ideas
                 WHERE agent_id = $1
                   AND status <> 'confirmed'
@@ -284,7 +287,7 @@ impl IdeaStore for PostgresIdeaStore {
                 RETURNING id, run_id, agent_id, claim, mechanism, is_wild, is_code,
                           novelty_rationale, sources, closest_match, status, rejection_reason,
                           test_status, evidence, embedding, user_outcome, outcome_note,
-                          created_at, updated_at"#,
+                          parent_idea_id, created_at, updated_at"#,
         )
         .bind(idea_id)
         .bind(agent_key.as_ref())
@@ -297,6 +300,166 @@ impl IdeaStore for PostgresIdeaStore {
             PorqueMemoryError::Conflict(format!("idea {idea_id} not found in scope {agent_key}"))
         })?;
         row.into_record()
+    }
+
+    async fn get_idea(
+        &self,
+        scope: &AgentScope,
+        idea_id: Uuid,
+    ) -> Result<Option<IdeaRecord>, PorqueMemoryError> {
+        let agent_key = scope.as_db_key();
+        let row = sqlx::query_as::<_, IdeaSqlRow>(
+            r#"SELECT id, run_id, agent_id, claim, mechanism, is_wild, is_code,
+                      novelty_rationale, sources, closest_match, status, rejection_reason,
+                      test_status, evidence, embedding, user_outcome, outcome_note,
+                      parent_idea_id, created_at, updated_at
+                 FROM ideas
+                WHERE id = $1 AND agent_id = $2"#,
+        )
+        .bind(idea_id)
+        .bind(agent_key.as_ref())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(IdeaSqlRow::into_record).transpose()
+    }
+
+    async fn update_idea_sources(
+        &self,
+        scope: &AgentScope,
+        idea_id: Uuid,
+        sources: &[IdeaSource],
+    ) -> Result<IdeaRecord, PorqueMemoryError> {
+        let current = self.get_idea(scope, idea_id).await?.ok_or_else(|| {
+            PorqueMemoryError::Conflict(format!(
+                "idea {idea_id} not found in scope {}",
+                scope.as_db_key()
+            ))
+        })?;
+        let merged = merge_idea_sources(&current.sources, sources);
+        let sources_json = serde_json::to_value(&merged)?;
+        let agent_key = scope.as_db_key();
+        let row = sqlx::query_as::<_, IdeaSqlRow>(
+            r#"UPDATE ideas
+                  SET sources = $3,
+                      updated_at = NOW()
+                WHERE id = $1 AND agent_id = $2
+                RETURNING id, run_id, agent_id, claim, mechanism, is_wild, is_code,
+                          novelty_rationale, sources, closest_match, status, rejection_reason,
+                          test_status, evidence, embedding, user_outcome, outcome_note,
+                          parent_idea_id, created_at, updated_at"#,
+        )
+        .bind(idea_id)
+        .bind(agent_key.as_ref())
+        .bind(sources_json)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| {
+            PorqueMemoryError::Conflict(format!("idea {idea_id} not found in scope {agent_key}"))
+        })?;
+        row.into_record()
+    }
+
+    async fn update_idea_novelty(
+        &self,
+        scope: &AgentScope,
+        idea_id: Uuid,
+        update: IdeaNoveltyUpdate,
+    ) -> Result<IdeaRecord, PorqueMemoryError> {
+        let current = self.get_idea(scope, idea_id).await?.ok_or_else(|| {
+            PorqueMemoryError::Conflict(format!(
+                "idea {idea_id} not found in scope {}",
+                scope.as_db_key()
+            ))
+        })?;
+        let rationale = if update.novelty_rationale.trim().is_empty() {
+            current.novelty_rationale
+        } else {
+            update.novelty_rationale
+        };
+        let status = update.status.unwrap_or(current.status);
+        let rejection_reason = update.rejection_reason.or(current.rejection_reason);
+        let closest_json = update
+            .closest_match
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()?;
+        let agent_key = scope.as_db_key();
+        let row = sqlx::query_as::<_, IdeaSqlRow>(
+            r#"UPDATE ideas
+                  SET closest_match = $3,
+                      novelty_rationale = $4,
+                      status = $5,
+                      rejection_reason = $6,
+                      updated_at = NOW()
+                WHERE id = $1 AND agent_id = $2
+                RETURNING id, run_id, agent_id, claim, mechanism, is_wild, is_code,
+                          novelty_rationale, sources, closest_match, status, rejection_reason,
+                          test_status, evidence, embedding, user_outcome, outcome_note,
+                          parent_idea_id, created_at, updated_at"#,
+        )
+        .bind(idea_id)
+        .bind(agent_key.as_ref())
+        .bind(closest_json)
+        .bind(rationale)
+        .bind(status.as_str())
+        .bind(rejection_reason)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| {
+            PorqueMemoryError::Conflict(format!("idea {idea_id} not found in scope {agent_key}"))
+        })?;
+        row.into_record()
+    }
+
+    async fn insert_expansion(
+        &self,
+        scope: &AgentScope,
+        expansion: NewIdeaExpansion,
+    ) -> Result<IdeaExpansion, PorqueMemoryError> {
+        if self.get_idea(scope, expansion.idea_id).await?.is_none() {
+            return Err(PorqueMemoryError::Conflict(format!(
+                "idea {} not found in scope {}",
+                expansion.idea_id,
+                scope.as_db_key()
+            )));
+        }
+        let id = Uuid::new_v4();
+        let agent_key = scope.as_db_key();
+        let sources_json = serde_json::to_value(&expansion.sources)?;
+        let row = sqlx::query_as::<_, IdeaExpansionSqlRow>(
+            r#"INSERT INTO idea_expansions (id, idea_id, agent_id, report, sources)
+               VALUES ($1, $2, $3, $4, $5)
+               RETURNING id, idea_id, agent_id, report, sources, created_at"#,
+        )
+        .bind(id)
+        .bind(expansion.idea_id)
+        .bind(agent_key.as_ref())
+        .bind(expansion.report)
+        .bind(sources_json)
+        .fetch_one(&self.pool)
+        .await?;
+        row.into_record()
+    }
+
+    async fn list_expansions_for_idea(
+        &self,
+        scope: &AgentScope,
+        idea_id: Uuid,
+    ) -> Result<Vec<IdeaExpansion>, PorqueMemoryError> {
+        let agent_key = scope.as_db_key();
+        let rows = sqlx::query_as::<_, IdeaExpansionSqlRow>(
+            r#"SELECT id, idea_id, agent_id, report, sources, created_at
+                 FROM idea_expansions
+                WHERE idea_id = $1 AND agent_id = $2
+                ORDER BY created_at ASC"#,
+        )
+        .bind(idea_id)
+        .bind(agent_key.as_ref())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(IdeaExpansionSqlRow::into_record)
+            .collect()
     }
 }
 

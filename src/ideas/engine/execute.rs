@@ -9,7 +9,7 @@ impl IdeasEngine {
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<IdeaRunView, IdeaError> {
         let topic = validate_topic_and_embeddings(topic, self.embedder.as_ref()).await?;
-        let run = self.store.create_run(scope, &topic).await?;
+        let run = self.store.create_run(scope, &topic, None).await?;
         self.execute_run(scope, run, cancel).await
     }
 
@@ -20,7 +20,7 @@ impl IdeasEngine {
         topic: &str,
     ) -> Result<SpawnedIdeaRun, IdeaError> {
         let topic = validate_topic_and_embeddings(topic, self.embedder.as_ref()).await?;
-        let run = self.store.create_run(&scope, &topic).await?;
+        let run = self.store.create_run(&scope, &topic, None).await?;
         let run_clone = run.clone();
         let engine = self.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -48,6 +48,7 @@ impl IdeasEngine {
         let topic = run.topic.clone();
         let started_at = Instant::now();
         let mut ctx = RunContext::new(scope.clone(), run_id, topic.clone());
+        self.seed_followup_context(&mut ctx, &run).await?;
         tracing::info!(
             run_id = %run_id,
             scope = ?scope,

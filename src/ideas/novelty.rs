@@ -170,6 +170,18 @@ pub fn structural_filter(
     None
 }
 
+/// True when `candidate_claim` restates `parent_claim` rather than extending it.
+#[must_use]
+pub fn parent_claim_restatement(candidate_claim: &str, parent_claim: &str) -> bool {
+    let candidate = candidate_claim.trim();
+    let parent = parent_claim.trim();
+    if candidate.is_empty() || parent.is_empty() {
+        return false;
+    }
+    candidate.eq_ignore_ascii_case(parent)
+        || token_jaccard(candidate, parent) >= PAST_JACCARD_THRESHOLD
+}
+
 /// Filter candidate `source_urls` down to URLs actually discovered during this run.
 #[must_use]
 pub fn bind_grounded_sources(
@@ -280,6 +292,7 @@ mod tests {
             embedding: emb,
             user_outcome: None,
             outcome_note: None,
+            parent_idea_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -359,6 +372,18 @@ mod tests {
     }
 
     #[test]
+    fn parent_claim_restatement_drops_repeats_and_keeps_extensions() {
+        assert!(parent_claim_restatement(
+            "Skip-list eviction for critical tokens",
+            "Skip-list eviction for critical tokens"
+        ));
+        assert!(!parent_claim_restatement(
+            "Hierarchical skip-list eviction by session",
+            "Skip-list eviction for critical tokens"
+        ));
+    }
+
+    #[test]
     fn fact_matches_unproven_idea_skips_unproven_but_allows_confirmed() {
         let unproven = sample_idea(
             "Hyperbolic Poincare tree quantization improves recall",
@@ -371,17 +396,17 @@ mod tests {
             vec![0.0, 1.0],
         );
         let list = [unproven.clone(), confirmed];
-        assert!(fact_matches_unproven_idea(
-            "Hyperbolic Poincare tree quantization improves recall",
-            Some(&[0.95, 0.05]),
-            &list,
-        )
-        .is_some());
-        assert!(fact_matches_unproven_idea(
-            "Verified latency optimization",
-            Some(&[0.0, 1.0]),
-            &list,
-        )
-        .is_none());
+        assert!(
+            fact_matches_unproven_idea(
+                "Hyperbolic Poincare tree quantization improves recall",
+                Some(&[0.95, 0.05]),
+                &list,
+            )
+            .is_some()
+        );
+        assert!(
+            fact_matches_unproven_idea("Verified latency optimization", Some(&[0.0, 1.0]), &list,)
+                .is_none()
+        );
     }
 }

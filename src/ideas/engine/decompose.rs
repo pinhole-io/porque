@@ -100,7 +100,11 @@ impl IdeasEngine {
                    \"assumptions\":[\"...\"],\"facets\":[{\"id\":\"...\",\"question\":\"...\",\
                    \"why_it_matters\":\"...\"}],\"success_criteria\":[\"...\"],\
                    \"out_of_scope\":[\"...\"]}";
-        let user = format!("Topic: {}", ctx.topic);
+        let user = if ctx.seed_notes.trim().is_empty() {
+            format!("Topic: {}", ctx.topic)
+        } else {
+            format!("Topic: {}\n{}", ctx.topic, ctx.seed_notes)
+        };
         ctx.counts.model_calls += 1;
         let raw = self.model.complete(sys, &user).await?;
         let decomposition = parse_decomposition(&raw, &ctx.topic, self.config.max_facets);

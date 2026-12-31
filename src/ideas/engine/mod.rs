@@ -5,8 +5,8 @@
 //! filtering, prior-work verification, and sandboxed baseline-comparison testing.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use serde::Deserialize;
@@ -16,25 +16,27 @@ use uuid::Uuid;
 
 use crate::embedder::PorqueEmbedder;
 use crate::ideas::novelty::{
-    bind_grounded_sources, extract_obvious_list, normalize_url_key, structural_filter,
-    DraftCandidate,
+    DraftCandidate, bind_grounded_sources, extract_obvious_list, normalize_url_key,
+    parent_claim_restatement, structural_filter,
 };
 use crate::ideas::seams::{
-    IdeaError, IdeaModelClient, IdeaResearcher, IdeaTestCase, IdeaTestOutcome, IdeaTester,
-    PriorWorkCheck, ResearchPassKind, ResearchPassOutput, ResearchPassRequest, TestFile,
+    IdeaError, IdeaExpandRequest, IdeaModelClient, IdeaResearcher, IdeaTestCase, IdeaTestOutcome,
+    IdeaTester, PriorWorkCheck, ResearchPassKind, ResearchPassOutput, ResearchPassRequest,
+    TestFile,
 };
 use crate::ideas::slices::IdeaMemoryReader;
 use crate::ideas::store::IdeaStore;
 use crate::ideas::types::{
-    ClosestMatch, IdeaDecomposition, IdeaRecord, IdeaRunCounts, IdeaRunRecord, IdeaRunStage,
-    IdeaRunView, IdeaSource, IdeaSpark, IdeaStatus, IdeaTestStatus, NewIdeaRecord,
-    UpdateRunProgress,
+    ClosestMatch, IdeaDecomposition, IdeaExpandView, IdeaExpansion, IdeaRecord, IdeaRunCounts,
+    IdeaRunRecord, IdeaRunStage, IdeaRunView, IdeaSource, IdeaSpark, IdeaStatus, IdeaTestStatus,
+    NewIdeaExpansion, NewIdeaRecord, UpdateRunProgress,
 };
 use crate::scope::AgentScope;
 
 mod decompose;
 mod draft;
 mod execute;
+mod expand;
 mod novelty_code;
 mod pool;
 mod prior;
@@ -145,6 +147,9 @@ struct RunContext {
     traces: Vec<TraceSnippet>,
     covered_facets: HashSet<String>,
     pending_spark_drafts: Vec<(DraftCandidate, Vec<IdeaSource>)>,
+    parent_idea_id: Option<Uuid>,
+    parent_claim: String,
+    seed_notes: String,
 }
 
 impl RunContext {
@@ -166,7 +171,19 @@ impl RunContext {
             traces: Vec::new(),
             covered_facets: HashSet::new(),
             pending_spark_drafts: Vec::new(),
+            parent_idea_id: None,
+            parent_claim: String::new(),
+            seed_notes: String::new(),
         }
+    }
+
+    fn prompt_block(&self) -> String {
+        let mut block = self.decomposition.to_untrusted_prompt_block();
+        if !self.seed_notes.trim().is_empty() {
+            block.push('\n');
+            block.push_str(self.seed_notes.trim());
+        }
+        block
     }
 
     fn push_trace(&mut self, source: &str, text: &str) {
@@ -225,6 +242,7 @@ impl RunContext {
             incomplete_prior_work: self.incomplete_prior_work,
             decomposition: self.decomposition.clone(),
             sparks: self.sparks.clone(),
+            parent_idea_id: self.parent_idea_id,
             error_message: None,
             created_at,
             updated_at: now,

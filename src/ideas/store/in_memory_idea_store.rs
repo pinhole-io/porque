@@ -6,6 +6,7 @@ use super::*;
 pub struct InMemoryIdeaStore {
     pub(super) runs: RwLock<Vec<IdeaRunRecord>>,
     pub(super) ideas: RwLock<Vec<IdeaRecord>>,
+    pub(super) expansions: RwLock<Vec<IdeaExpansion>>,
 }
 
 impl InMemoryIdeaStore {
@@ -21,6 +22,7 @@ impl IdeaStore for InMemoryIdeaStore {
         &self,
         scope: &AgentScope,
         topic: &str,
+        parent_idea_id: Option<Uuid>,
     ) -> Result<IdeaRunRecord, PorqueMemoryError> {
         let now = Utc::now();
         let run = IdeaRunRecord {
@@ -34,6 +36,7 @@ impl IdeaStore for InMemoryIdeaStore {
             incomplete_prior_work: false,
             decomposition: crate::ideas::types::IdeaDecomposition::default(),
             sparks: Vec::new(),
+            parent_idea_id,
             error_message: None,
             created_at: now,
             updated_at: now,
@@ -158,6 +161,7 @@ impl IdeaStore for InMemoryIdeaStore {
             embedding: idea.embedding,
             user_outcome: None,
             outcome_note: None,
+            parent_idea_id: idea.parent_idea_id,
             created_at: now,
             updated_at: now,
         };
@@ -256,5 +260,116 @@ impl IdeaStore for InMemoryIdeaStore {
         idea.status = outcome_status(outcome);
         idea.updated_at = Utc::now();
         Ok(idea.clone())
+    }
+
+    async fn get_idea(
+        &self,
+        scope: &AgentScope,
+        idea_id: Uuid,
+    ) -> Result<Option<IdeaRecord>, PorqueMemoryError> {
+        let key = scope.as_db_key();
+        Ok(self
+            .ideas
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|i| i.id == idea_id && i.agent_id == key.as_ref())
+            .cloned())
+    }
+
+    async fn update_idea_sources(
+        &self,
+        scope: &AgentScope,
+        idea_id: Uuid,
+        sources: &[IdeaSource],
+    ) -> Result<IdeaRecord, PorqueMemoryError> {
+        let key = scope.as_db_key();
+        let mut ideas = self.ideas.write().unwrap_or_else(|e| e.into_inner());
+        let Some(idea) = ideas
+            .iter_mut()
+            .find(|i| i.id == idea_id && i.agent_id == key.as_ref())
+        else {
+            return Err(PorqueMemoryError::Conflict(format!(
+                "idea {idea_id} not found in scope {key}"
+            )));
+        };
+        idea.sources = merge_idea_sources(&idea.sources, sources);
+        idea.updated_at = Utc::now();
+        Ok(idea.clone())
+    }
+
+    async fn update_idea_novelty(
+        &self,
+        scope: &AgentScope,
+        idea_id: Uuid,
+        update: IdeaNoveltyUpdate,
+    ) -> Result<IdeaRecord, PorqueMemoryError> {
+        let key = scope.as_db_key();
+        let mut ideas = self.ideas.write().unwrap_or_else(|e| e.into_inner());
+        let Some(idea) = ideas
+            .iter_mut()
+            .find(|i| i.id == idea_id && i.agent_id == key.as_ref())
+        else {
+            return Err(PorqueMemoryError::Conflict(format!(
+                "idea {idea_id} not found in scope {key}"
+            )));
+        };
+        idea.closest_match = update.closest_match;
+        if !update.novelty_rationale.trim().is_empty() {
+            idea.novelty_rationale = update.novelty_rationale;
+        }
+        if let Some(status) = update.status {
+            idea.status = status;
+        }
+        if update.rejection_reason.is_some() {
+            idea.rejection_reason = update.rejection_reason;
+        }
+        idea.updated_at = Utc::now();
+        Ok(idea.clone())
+    }
+
+    async fn insert_expansion(
+        &self,
+        scope: &AgentScope,
+        expansion: NewIdeaExpansion,
+    ) -> Result<IdeaExpansion, PorqueMemoryError> {
+        if self.get_idea(scope, expansion.idea_id).await?.is_none() {
+            return Err(PorqueMemoryError::Conflict(format!(
+                "idea {} not found in scope {}",
+                expansion.idea_id,
+                scope.as_db_key()
+            )));
+        }
+        let rec = IdeaExpansion {
+            id: Uuid::new_v4(),
+            idea_id: expansion.idea_id,
+            agent_id: scope.as_db_key().into_owned(),
+            report: expansion.report,
+            sources: expansion.sources,
+            created_at: Utc::now(),
+        };
+        self.expansions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(rec.clone());
+        Ok(rec)
+    }
+
+    async fn list_expansions_for_idea(
+        &self,
+        scope: &AgentScope,
+        idea_id: Uuid,
+    ) -> Result<Vec<IdeaExpansion>, PorqueMemoryError> {
+        let key = scope.as_db_key();
+        let mut items: Vec<IdeaExpansion> = self
+            .expansions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|e| e.idea_id == idea_id && e.agent_id == key.as_ref())
+            .cloned()
+            .collect();
+        items.sort_by_key(|a| a.created_at);
+        Ok(items)
     }
 }

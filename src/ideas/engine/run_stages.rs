@@ -9,6 +9,7 @@ struct ResearchJobResult {
 struct ResearchWave<'a> {
     topic: &'a str,
     decomposition: &'a IdeaDecomposition,
+    seed_notes: &'a str,
     covered_facets: &'a HashSet<String>,
     round: u32,
     round_feedback: &'a str,
@@ -29,7 +30,14 @@ impl IdeasEngine {
         ctx: &mut RunContext,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Vec<IdeaRecord>, IdeaError> {
-        let past_ideas = self.store.list_recent_ideas(&ctx.scope, 100).await?;
+        let mut past_ideas = self.store.list_recent_ideas(&ctx.scope, 100).await?;
+        if let Some(parent_id) = ctx.parent_idea_id {
+            if !past_ideas.iter().any(|idea| idea.id == parent_id) {
+                if let Some(parent) = self.store.get_idea(&ctx.scope, parent_id).await? {
+                    past_ideas.insert(0, parent);
+                }
+            }
+        }
         let check_cancel = |cancel: &Option<Arc<AtomicBool>>| {
             if cancel
                 .as_ref()
@@ -48,12 +56,14 @@ impl IdeasEngine {
         let research_engine = self.clone();
         let research_topic = ctx.topic.clone();
         let research_decomposition = ctx.decomposition.clone();
+        let research_seed = ctx.seed_notes.clone();
         let research_cancel = cancel.clone();
         let research_task = tokio::spawn(async move {
             research_engine
                 .execute_research_jobs(ResearchWave {
                     topic: &research_topic,
                     decomposition: &research_decomposition,
+                    seed_notes: &research_seed,
                     covered_facets: &HashSet::new(),
                     round: 1,
                     round_feedback: "",
@@ -114,6 +124,7 @@ impl IdeasEngine {
                     .execute_research_jobs(ResearchWave {
                         topic: &ctx.topic,
                         decomposition: &ctx.decomposition,
+                        seed_notes: &ctx.seed_notes,
                         covered_facets: &ctx.covered_facets,
                         round,
                         round_feedback: &round_feedback,
@@ -313,7 +324,7 @@ impl IdeasEngine {
         let memory_engine = self.clone();
         let memory_scope = ctx.scope.clone();
         let memory_topic = ctx.topic.clone();
-        let memory_decomposition = ctx.decomposition.to_untrusted_prompt_block();
+        let memory_decomposition = ctx.prompt_block();
         let allow_memory_call = ctx.counts.model_calls < self.config.max_model_calls;
         let memory_task = tokio::spawn(async move {
             memory_engine
@@ -339,8 +350,9 @@ impl IdeasEngine {
     ) -> Result<Vec<ResearchJobResult>, IdeaError> {
         let mut jobs = Vec::new();
         let prior_notes = format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
             wave.decomposition.to_untrusted_prompt_block(),
+            wave.seed_notes,
             wave.round_feedback
         );
         for pass in ResearchPassKind::all() {
@@ -424,7 +436,7 @@ impl IdeasEngine {
         let jobs: Vec<ResearchJobResult> = results.into_iter().take(remaining).collect();
         let engine = self.clone();
         let topic = ctx.topic.clone();
-        let decomposition = ctx.decomposition.to_untrusted_prompt_block();
+        let decomposition = ctx.prompt_block();
         let obvious = ctx.obvious_list.clone();
         let feedback = round_feedback.to_string();
         let drafted = map_bounded(jobs, self.config.max_parallel_jobs, cancel, move |job| {
@@ -497,6 +509,26 @@ impl IdeasEngine {
 
         let mut filtered_candidates = Vec::new();
         for (cand, pass_sources, emb, text) in embedded {
+            if ctx.parent_idea_id.is_some()
+                && parent_claim_restatement(&cand.claim, &ctx.parent_claim)
+            {
+                let reason = format!("restates parent claim: {}", ctx.parent_claim);
+                ctx.counts.filtered_out += 1;
+                round_feedback.push_str(&format!("- Rejected ({reason}): {}\n", cand.claim));
+                ctx.push_trace("filter_reject", &format!("{} ({reason})", cand.claim));
+                self.persist_rejected(
+                    ctx,
+                    &cand,
+                    &pass_sources,
+                    None,
+                    &reason,
+                    IdeaTestStatus::NotRun,
+                    "",
+                    emb,
+                )
+                .await?;
+                continue;
+            }
             if let Some(reason) =
                 structural_filter(&cand, &emb, &ctx.obvious_list, past_ideas, seen_candidates)
             {
@@ -533,23 +565,32 @@ impl IdeasEngine {
             .into_iter()
             .take(self.config.max_prior_work_per_round.max(1))
             .collect();
-        let engine = self.clone();
-        let checks = map_bounded(
-            jobs,
-            self.config.max_parallel_jobs,
-            cancel.clone(),
-            move |(cand, sources, emb)| {
-                let engine = engine.clone();
-                async move {
-                    let prior = engine
-                        .researcher
-                        .check_prior_work(&cand.claim, &cand.mechanism)
-                        .await?;
-                    Ok((cand, sources, emb, prior))
-                }
-            },
-        )
-        .await?;
+        if cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Err(IdeaError::Cancelled);
+        }
+        let claim_pairs: Vec<(String, String)> = jobs
+            .iter()
+            .map(|(cand, _, _)| (cand.claim.clone(), cand.mechanism.clone()))
+            .collect();
+        let priors = self
+            .researcher
+            .check_prior_work_batch(&ctx.topic, &claim_pairs)
+            .await?;
+        if priors.len() != jobs.len() {
+            return Err(IdeaError::Researcher(format!(
+                "prior-work batch returned {} results for {} claims",
+                priors.len(),
+                jobs.len()
+            )));
+        }
+        let checks: Vec<_> = jobs
+            .into_iter()
+            .zip(priors)
+            .map(|((cand, sources, emb), prior)| (cand, sources, emb, prior))
+            .collect();
 
         let mut verified_round = Vec::new();
         let mut judge_jobs = Vec::new();
@@ -605,6 +646,7 @@ impl IdeasEngine {
                             test_status: IdeaTestStatus::NotRun,
                             evidence: cand.falsification_test.clone(),
                             embedding: emb,
+                            parent_idea_id: ctx.parent_idea_id,
                         },
                     )
                     .await?;

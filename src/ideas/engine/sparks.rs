@@ -2,7 +2,7 @@ use serde::Deserialize;
 
 use super::pool::map_bounded;
 use super::*;
-use crate::ideas::novelty::{cosine_similarity, token_jaccard, DraftCandidate};
+use crate::ideas::novelty::{DraftCandidate, cosine_similarity, token_jaccard};
 
 const SPARK_EMBEDDING_DUPLICATE: f32 = 0.86;
 use crate::ideas::seams::ResearchPassRequest;
@@ -167,7 +167,7 @@ impl IdeasEngine {
         let user = format!(
             "Topic: {}\n{}\nAssigned draft claims to avoid restating: {assigned}\n\n{}",
             ctx.topic,
-            ctx.decomposition.to_untrusted_prompt_block(),
+            ctx.prompt_block(),
             ctx.trace_prompt_block()
         );
         ctx.counts.model_calls += 1;
@@ -308,7 +308,7 @@ impl IdeasEngine {
 
         let engine = self.clone();
         let topic = ctx.topic.clone();
-        let decomposition = ctx.decomposition.to_untrusted_prompt_block();
+        let decomposition = ctx.prompt_block();
         let feedback = round_feedback.to_string();
         let jobs: Vec<(usize, String)> = followups;
         let results = map_bounded(
@@ -348,7 +348,7 @@ impl IdeasEngine {
                 continue;
             }
             ctx.counts.model_calls += 1;
-            let decomposition_block = ctx.decomposition.to_untrusted_prompt_block();
+            let decomposition_block = ctx.prompt_block();
             let drafted = self
                 .call_research_draft(super::draft::ResearchDraftInput {
                     topic: &ctx.topic,
@@ -440,6 +440,7 @@ mod tests {
             embedding: vec![0.0, 1.0],
             user_outcome: None,
             outcome_note: None,
+            parent_idea_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

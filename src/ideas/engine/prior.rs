@@ -84,6 +84,7 @@ impl IdeasEngine {
                     test_status,
                     evidence: evidence.to_string(),
                     embedding,
+                    parent_idea_id: ctx.parent_idea_id,
                 },
             )
             .await?;

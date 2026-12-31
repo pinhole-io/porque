@@ -302,6 +302,7 @@ async fn prior_work_exists_rejects_idea_and_records_rejection() {
                     url: "https://example.org/topic".into(),
                     source: "web".into(),
                 }],
+                ..ResearchPassOutput::default()
             })
             .with_default_prior(PriorWorkCheck {
                 queries: vec!["prior q".into()],
@@ -820,4 +821,425 @@ async fn cancel_during_research_wave_marks_run_interrupted() {
         .expect("get run")
         .expect("run exists");
     assert_eq!(run.stage, IdeaRunStage::Interrupted);
+}
+
+async fn insert_parent_idea(
+    store: &InMemoryIdeaStore,
+    scope: &AgentScope,
+    claim: &str,
+    mechanism: &str,
+) -> crate::ideas::IdeaRecord {
+    let run = store
+        .create_run(scope, "parent topic", None)
+        .await
+        .expect("parent run");
+    store
+        .insert_idea(
+            scope,
+            crate::ideas::NewIdeaRecord {
+                run_id: run.id,
+                claim: claim.to_string(),
+                mechanism: mechanism.to_string(),
+                is_wild: false,
+                is_code: false,
+                novelty_rationale: "parent".into(),
+                sources: vec![crate::ideas::IdeaSource {
+                    title: "Parent source".into(),
+                    url: "https://example.org/parent".into(),
+                    source: "web".into(),
+                }],
+                closest_match: None,
+                status: crate::ideas::IdeaStatus::Selected,
+                rejection_reason: None,
+                test_status: IdeaTestStatus::UserTestProvided,
+                evidence: "run parent bench".into(),
+                embedding: vec![1.0, 0.0, 0.0, 0.0],
+                parent_idea_id: None,
+            },
+        )
+        .await
+        .expect("parent idea")
+}
+
+fn expand_engine(
+    store: Arc<InMemoryIdeaStore>,
+    researcher: Arc<ScriptedResearcher>,
+    model: Arc<ScriptedModelClient>,
+) -> IdeasEngine {
+    IdeasEngine {
+        store,
+        memory_reader: Arc::new(InMemoryIdeaMemoryReader::new()),
+        embedder: Arc::new(HashEmbedder),
+        model,
+        researcher,
+        tester: Arc::new(ScriptedTester::new()),
+        config: IdeasEngineConfig {
+            max_rounds: 1,
+            ..Default::default()
+        },
+    }
+}
+
+#[tokio::test]
+async fn expand_idea_persists_report_and_merges_sources() {
+    let store = Arc::new(InMemoryIdeaStore::new());
+    let parent = insert_parent_idea(
+        store.as_ref(),
+        &AgentScope::Owner,
+        "Skip-list eviction for critical tokens",
+        "Keep a skip list of user-marked tokens during cache eviction",
+    )
+    .await;
+    let researcher = Arc::new(
+        ScriptedResearcher::new().with_default_expand(ResearchPassOutput {
+            query: "expand".into(),
+            notes: "Deeper findings on skip-list eviction".into(),
+            sources: vec![crate::ideas::IdeaSource {
+                title: "Expanded source".into(),
+                url: "https://example.org/expand".into(),
+                source: "web".into(),
+            }],
+            ..ResearchPassOutput::default()
+        }),
+    );
+    let engine = expand_engine(
+        store.clone(),
+        researcher.clone(),
+        build_scripted_model(false),
+    );
+    let view = engine
+        .expand_idea(&AgentScope::Owner, parent.id, false)
+        .await
+        .expect("expand");
+    assert_eq!(
+        view.expansion.report,
+        "Deeper findings on skip-list eviction"
+    );
+    assert!(view.followup_run.is_none());
+    assert!(view
+        .idea
+        .sources
+        .iter()
+        .any(|src| src.url == "https://example.org/expand"));
+    let expansions = store
+        .list_expansions_for_idea(&AgentScope::Owner, parent.id)
+        .await
+        .expect("list expansions");
+    assert_eq!(expansions.len(), 1);
+    let recorded = researcher.recorded_expands();
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].claim.contains("Skip-list eviction"));
+    assert!(recorded[0].mechanism.contains("skip list"));
+    assert!(recorded[0]
+        .existing_urls
+        .iter()
+        .any(|url| url == "https://example.org/parent"));
+    assert!(recorded[0].prior_notes.contains("Closest match:"));
+    assert!(recorded[0].prior_notes.contains("Novelty rationale:"));
+}
+
+#[tokio::test]
+async fn expand_idea_persists_rechecked_closest_match() {
+    let store = Arc::new(InMemoryIdeaStore::new());
+    let parent = insert_parent_idea(
+        store.as_ref(),
+        &AgentScope::Owner,
+        "Skip-list eviction for critical tokens",
+        "Keep a skip list of user-marked tokens during cache eviction",
+    )
+    .await;
+    let researcher = Arc::new(
+        ScriptedResearcher::new().with_default_expand(ResearchPassOutput {
+            query: "expand".into(),
+            notes: "## Novelty\n\nVerdict: exists\nClosest match: Ehcache setPinned".into(),
+            sources: vec![crate::ideas::IdeaSource {
+                title: "Ehcache setPinned".into(),
+                url: "https://www.ehcache.org/apidocs/2.6.9/net/sf/ehcache/Cache.html".into(),
+                source: "web".into(),
+            }],
+            closest_match: Some(crate::ideas::ClosestMatch {
+                title: "Ehcache setPinned".into(),
+                url: "https://www.ehcache.org/apidocs/2.6.9/net/sf/ehcache/Cache.html".into(),
+                source: "web".into(),
+                semantic_score: 0.81,
+                difference: None,
+            }),
+            novelty_rationale: Some("cache pinning already exists".into()),
+            prior_work_verdict: Some("exists".into()),
+            prior_work_incomplete: false,
+        }),
+    );
+    let engine = expand_engine(store.clone(), researcher, build_scripted_model(false));
+    let view = engine
+        .expand_idea(&AgentScope::Owner, parent.id, false)
+        .await
+        .expect("expand");
+    assert_eq!(
+        view.idea
+            .closest_match
+            .as_ref()
+            .map(|item| item.title.as_str()),
+        Some("Ehcache setPinned")
+    );
+    assert_eq!(view.idea.status, crate::ideas::IdeaStatus::Rejected);
+    assert!(view.expansion.report.contains("Verdict: exists"));
+}
+
+#[tokio::test]
+async fn expand_idea_marks_incomplete_prior_work_not_novel() {
+    let store = Arc::new(InMemoryIdeaStore::new());
+    let parent = insert_parent_idea(
+        store.as_ref(),
+        &AgentScope::Owner,
+        "Skip-list eviction for critical tokens",
+        "Keep a skip list of user-marked tokens during cache eviction",
+    )
+    .await;
+    let researcher = Arc::new(
+        ScriptedResearcher::new().with_default_expand(ResearchPassOutput {
+            query: "expand".into(),
+            notes: "## Novelty\n\nVerdict: not_fully_checked".into(),
+            sources: Vec::new(),
+            prior_work_verdict: Some("not_fully_checked".into()),
+            prior_work_incomplete: true,
+            novelty_rationale: Some(
+                "prior-work search incomplete; novelty was not fully checked".into(),
+            ),
+            ..ResearchPassOutput::default()
+        }),
+    );
+    let engine = expand_engine(store, researcher, build_scripted_model(false));
+    let view = engine
+        .expand_idea(&AgentScope::Owner, parent.id, false)
+        .await
+        .expect("expand");
+    assert_eq!(view.idea.status, crate::ideas::IdeaStatus::NotFullyChecked);
+    assert_ne!(view.idea.novelty_rationale, "token-aware");
+}
+
+#[tokio::test]
+async fn expand_idea_rejects_incoherent_claim_not_novel() {
+    let store = Arc::new(InMemoryIdeaStore::new());
+    let parent = insert_parent_idea(
+        store.as_ref(),
+        &AgentScope::Owner,
+        "Big foot is really a duck",
+        "Bigfoot is a duck",
+    )
+    .await;
+    let researcher = Arc::new(
+        ScriptedResearcher::new().with_default_expand(ResearchPassOutput {
+            query: "expand".into(),
+            notes: "## Novelty\n\nVerdict: incoherent".into(),
+            sources: Vec::new(),
+            prior_work_verdict: Some("incoherent".into()),
+            novelty_rationale: Some("claim is not a coherent idea".into()),
+            ..ResearchPassOutput::default()
+        }),
+    );
+    let engine = expand_engine(store, researcher, build_scripted_model(false));
+    let view = engine
+        .expand_idea(&AgentScope::Owner, parent.id, false)
+        .await
+        .expect("expand");
+    assert_eq!(view.idea.status, crate::ideas::IdeaStatus::Rejected);
+    assert_ne!(view.idea.novelty_rationale, "token-aware");
+}
+
+#[tokio::test]
+async fn expand_idea_can_start_followups_after_saving_the_report() {
+    let store = Arc::new(InMemoryIdeaStore::new());
+    let parent = insert_parent_idea(
+        store.as_ref(),
+        &AgentScope::Owner,
+        "Skip-list eviction for critical tokens",
+        "Keep a skip list of user-marked tokens during cache eviction",
+    )
+    .await;
+    let researcher = Arc::new(
+        ScriptedResearcher::new().with_default_expand(ResearchPassOutput {
+            query: "expand".into(),
+            notes: "Deeper findings on skip-list eviction".into(),
+            sources: vec![crate::ideas::IdeaSource {
+                title: "Expanded source".into(),
+                url: "https://example.org/expand".into(),
+                source: "web".into(),
+            }],
+            ..ResearchPassOutput::default()
+        }),
+    );
+    let engine = expand_engine(store.clone(), researcher, build_scripted_model(false));
+    let view = engine
+        .expand_idea(&AgentScope::Owner, parent.id, true)
+        .await
+        .expect("expand with followups");
+    assert_eq!(
+        view.expansion.report,
+        "Deeper findings on skip-list eviction"
+    );
+    let followup = view.followup_run.expect("followup run");
+    assert_eq!(followup.parent_idea_id, Some(parent.id));
+    assert_eq!(followup.topic, parent.claim);
+}
+
+#[tokio::test]
+async fn followups_without_expansion_seed_parent_claim_and_store_parent_ids() {
+    let store = Arc::new(InMemoryIdeaStore::new());
+    let parent = insert_parent_idea(
+        store.as_ref(),
+        &AgentScope::Owner,
+        "Skip-list eviction for critical tokens",
+        "Keep a skip list of user-marked tokens during cache eviction",
+    )
+    .await;
+    let model = build_scripted_model(false);
+    let engine = expand_engine(
+        store.clone(),
+        Arc::new(ScriptedResearcher::new()),
+        model.clone(),
+    );
+    let spawned = engine
+        .start_followups(AgentScope::Owner, parent.id)
+        .await
+        .expect("followups");
+    assert_eq!(spawned.run.parent_idea_id, Some(parent.id));
+    assert_eq!(spawned.run.topic, parent.claim);
+    let view = spawned.handle.await.expect("join").expect("run");
+    assert_eq!(view.run.parent_idea_id, Some(parent.id));
+    let ideas = store
+        .list_ideas_for_run(&AgentScope::Owner, view.run.id)
+        .await
+        .expect("child ideas");
+    assert!(!ideas.is_empty());
+    assert!(ideas
+        .iter()
+        .all(|idea| idea.parent_idea_id == Some(parent.id)));
+    let prompts = model.recorded_prompts();
+    assert!(prompts.iter().any(|(_, user)| {
+        user.contains("Parent claim: Skip-list eviction for critical tokens")
+            && user.contains("Keep a skip list of user-marked tokens")
+    }));
+}
+
+#[tokio::test]
+async fn followups_use_latest_expansion_notes() {
+    let store = Arc::new(InMemoryIdeaStore::new());
+    let parent = insert_parent_idea(
+        store.as_ref(),
+        &AgentScope::Owner,
+        "Skip-list eviction for critical tokens",
+        "Keep a skip list of user-marked tokens during cache eviction",
+    )
+    .await;
+    store
+        .insert_expansion(
+            &AgentScope::Owner,
+            crate::ideas::NewIdeaExpansion {
+                idea_id: parent.id,
+                report: "first expansion report".into(),
+                sources: vec![],
+            },
+        )
+        .await
+        .expect("first expansion");
+    store
+        .insert_expansion(
+            &AgentScope::Owner,
+            crate::ideas::NewIdeaExpansion {
+                idea_id: parent.id,
+                report: "latest expansion report with session partitions".into(),
+                sources: vec![],
+            },
+        )
+        .await
+        .expect("second expansion");
+    let model = build_scripted_model(false);
+    let engine = expand_engine(
+        store.clone(),
+        Arc::new(ScriptedResearcher::new()),
+        model.clone(),
+    );
+    let spawned = engine
+        .start_followups(AgentScope::Owner, parent.id)
+        .await
+        .expect("followups");
+    let _ = spawned.handle.await.expect("join").expect("run");
+    let prompts = model.recorded_prompts();
+    assert!(prompts
+        .iter()
+        .any(|(_, user)| { user.contains("latest expansion report with session partitions") }));
+    assert!(!prompts
+        .iter()
+        .any(|(_, user)| user.contains("first expansion report")
+            && !user.contains("latest expansion report with session partitions")));
+}
+
+#[tokio::test]
+async fn followups_drop_parent_claim_restatements() {
+    let store = Arc::new(InMemoryIdeaStore::new());
+    let parent = insert_parent_idea(
+        store.as_ref(),
+        &AgentScope::Owner,
+        "Bloom-backed negative idea cache",
+        "Encode rejected claim shingles in a counting Bloom filter before model calls",
+    )
+    .await;
+    let engine = expand_engine(
+        store.clone(),
+        Arc::new(ScriptedResearcher::new()),
+        build_scripted_model(false),
+    );
+    let spawned = engine
+        .start_followups(AgentScope::Owner, parent.id)
+        .await
+        .expect("followups");
+    let view = spawned.handle.await.expect("join").expect("run");
+    assert!(view
+        .ideas
+        .iter()
+        .all(|idea| idea.claim != "Bloom-backed negative idea cache"));
+    let ideas = store
+        .list_ideas_for_run(&AgentScope::Owner, view.run.id)
+        .await
+        .expect("all child ideas");
+    assert!(ideas.iter().any(|idea| {
+        idea.claim == "Bloom-backed negative idea cache"
+            && idea
+                .rejection_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("restates parent claim"))
+    }));
+}
+
+#[tokio::test]
+async fn expand_and_followups_reject_missing_or_foreign_scope_ids() {
+    let store = Arc::new(InMemoryIdeaStore::new());
+    let parent = insert_parent_idea(
+        store.as_ref(),
+        &AgentScope::Owner,
+        "Skip-list eviction for critical tokens",
+        "Keep a skip list of user-marked tokens during cache eviction",
+    )
+    .await;
+    let engine = expand_engine(
+        store,
+        Arc::new(ScriptedResearcher::new()),
+        build_scripted_model(false),
+    );
+    let missing = Uuid::new_v4();
+    let missing_expand = engine
+        .expand_idea(&AgentScope::Owner, missing, false)
+        .await
+        .expect_err("missing expand");
+    assert!(matches!(missing_expand, IdeaError::NotFound(_)));
+    match engine.start_followups(AgentScope::Chief, parent.id).await {
+        Err(IdeaError::NotFound(_)) => {}
+        Err(err) => panic!("foreign followups: {err}"),
+        Ok(_) => panic!("foreign followups must fail"),
+    }
+    let missing_follow = engine
+        .start_expand_background(AgentScope::Owner, missing, false)
+        .await
+        .expect_err("missing background expand");
+    assert!(matches!(missing_follow, IdeaError::NotFound(_)));
 }

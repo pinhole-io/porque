@@ -34,7 +34,7 @@ impl IdeasEngine {
         let user = format!(
             "Obvious list: {:?}\n{}\nPast ideas:\n{}\nCandidates:\n{}",
             ctx.obvious_list,
-            ctx.decomposition.to_untrusted_prompt_block(),
+            ctx.prompt_block(),
             past_summary,
             serde_json::to_string_pretty(&cand_json).unwrap_or_default()
         );

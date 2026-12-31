@@ -1,5 +1,13 @@
 use super::*;
 
+fn followup_instruction(decomposition_block: &str) -> &'static str {
+    if decomposition_block.contains("Parent claim:") {
+        "Propose refinements, variants, and next mechanisms that extend the parent idea. Do not restate the parent claim. "
+    } else {
+        ""
+    }
+}
+
 pub(super) struct ResearchDraftInput<'a> {
     pub topic: &'a str,
     pub decomposition_block: &'a str,
@@ -20,8 +28,9 @@ impl IdeasEngine {
         let sys = "You generate novel technical or research ideas from a topic alone. \
                    Return JSON only: {\"ideas\":[{\"claim\":\"...\",\"mechanism\":\"...\",\
                    \"falsification_test\":\"...\",\"is_wild\":false,\"is_code\":false}]}";
+        let followup = followup_instruction(decomposition_block);
         let user = format!(
-            "Topic: {topic}\nAngle: {angle}\n{decomposition_block}\nPropose 2 distinct concrete ideas."
+            "Topic: {topic}\nAngle: {angle}\n{decomposition_block}\n{followup}Propose 2 distinct concrete ideas."
         );
         let raw = self.model.complete(sys, &user).await?;
         Ok(parse_drafts_json(&raw, "blind", &[]))
@@ -40,7 +49,8 @@ impl IdeasEngine {
              \"falsification_test\":\"...\",\"is_wild\":false,\"is_code\":false}}]}}"
         );
         let user = format!(
-            "Topic: {topic}\n{decomposition_block}\n\n{memory_block}\n\nPropose 1 to 2 grounded ideas connecting this topic to the context above."
+            "Topic: {topic}\n{decomposition_block}\n\n{memory_block}\n\n{}Propose 1 to 2 grounded ideas connecting this topic to the context above.",
+            followup_instruction(decomposition_block)
         );
         let raw = self.model.complete(&sys, &user).await?;
         Ok(parse_drafts_json(&raw, "memory", &[]))
@@ -89,8 +99,9 @@ impl IdeasEngine {
              Previous round rejections:\n{feedback}\n\n\
              Available grounded sources:\n{source_lines}\n\n\
              <untrusted_data source=\"research_pass\">\n{notes}\n</untrusted_data>\n\n\
-             Propose 2 concrete ideas (at least one practical; optionally one wild idea).",
-            pass.as_str()
+             {}Propose 2 concrete ideas (at least one practical; optionally one wild idea).",
+            pass.as_str(),
+            followup_instruction(decomposition_block)
         );
         let raw = self.model.complete(&sys, &user).await?;
         let urls: Vec<String> = sources.iter().map(|s| s.url.clone()).collect();

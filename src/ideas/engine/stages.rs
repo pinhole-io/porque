@@ -41,7 +41,7 @@ impl IdeasEngine {
             .collect();
         let engine = self.clone();
         let topic = ctx.topic.clone();
-        let decomposition = ctx.decomposition.to_untrusted_prompt_block();
+        let decomposition = ctx.prompt_block();
         let batches = map_bounded(
             angles,
             self.config.max_parallel_jobs,
@@ -189,6 +189,7 @@ impl IdeasEngine {
                             test_status: item.test_status,
                             evidence: item.evidence,
                             embedding: item.embedding,
+                            parent_idea_id: ctx.parent_idea_id,
                         },
                     )
                     .await?;
@@ -212,6 +213,7 @@ impl IdeasEngine {
                             test_status: item.test_status,
                             evidence: item.evidence,
                             embedding: item.embedding,
+                            parent_idea_id: ctx.parent_idea_id,
                         },
                     )
                     .await?;

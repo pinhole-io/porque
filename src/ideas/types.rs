@@ -342,6 +342,8 @@ pub struct IdeaRunRecord {
     pub decomposition: IdeaDecomposition,
     #[serde(default)]
     pub sparks: Vec<IdeaSpark>,
+    #[serde(default)]
+    pub parent_idea_id: Option<Uuid>,
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -369,6 +371,8 @@ pub struct IdeaRecord {
     pub embedding: Vec<f32>,
     pub user_outcome: Option<IdeaUserOutcome>,
     pub outcome_note: Option<String>,
+    #[serde(default)]
+    pub parent_idea_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -389,6 +393,43 @@ pub struct NewIdeaRecord {
     pub test_status: IdeaTestStatus,
     pub evidence: String,
     pub embedding: Vec<f32>,
+    pub parent_idea_id: Option<Uuid>,
+}
+
+/// Persisted deeper research report for one stored idea.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeaExpansion {
+    pub id: Uuid,
+    pub idea_id: Uuid,
+    pub agent_id: String,
+    pub report: String,
+    pub sources: Vec<IdeaSource>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Input to store a new expansion report.
+#[derive(Debug, Clone)]
+pub struct NewIdeaExpansion {
+    pub idea_id: Uuid,
+    pub report: String,
+    pub sources: Vec<IdeaSource>,
+}
+
+/// Novelty fields rewritten after expanding an idea.
+#[derive(Debug, Clone)]
+pub struct IdeaNoveltyUpdate {
+    pub closest_match: Option<ClosestMatch>,
+    pub novelty_rationale: String,
+    pub status: Option<IdeaStatus>,
+    pub rejection_reason: Option<String>,
+}
+
+/// Result of expanding research on one stored idea.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IdeaExpandView {
+    pub idea: IdeaRecord,
+    pub expansion: IdeaExpansion,
+    pub followup_run: Option<IdeaRunRecord>,
 }
 
 /// Run progress update written between stages.

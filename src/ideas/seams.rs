@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::ideas::types::IdeaSource;
 use crate::PorqueMemoryError;
+use crate::ideas::types::{ClosestMatch, IdeaSource};
 
 /// Typed error returned by the ideas engine and its host seams.
 #[derive(Debug, Error)]
@@ -34,6 +34,9 @@ pub enum IdeaError {
 
     #[error("cancelled")]
     Cancelled,
+
+    #[error("not found: {0}")]
+    NotFound(String),
 }
 
 /// Which of the three research angles to run in a pass.
@@ -65,11 +68,23 @@ impl ResearchPassKind {
 }
 
 /// Output of one research pass from the host researcher.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ResearchPassOutput {
     pub query: String,
     pub notes: String,
     pub sources: Vec<IdeaSource>,
+    /// Closest prior-work match found while expanding an idea.
+    #[serde(default)]
+    pub closest_match: Option<ClosestMatch>,
+    /// Novelty rationale from the expand prior-work check.
+    #[serde(default)]
+    pub novelty_rationale: Option<String>,
+    /// `exists`, `similar`, `novel`, or `not_fully_checked` after expand.
+    #[serde(default)]
+    pub prior_work_verdict: Option<String>,
+    /// True when expand prior-work search was incomplete.
+    #[serde(default)]
+    pub prior_work_incomplete: bool,
 }
 
 /// One research job, optionally scoped to a decomposed facet or spark follow-up.
@@ -144,6 +159,15 @@ pub struct PriorWorkCheck {
     pub incomplete: bool,
 }
 
+/// Input for expanding research on one stored idea.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeaExpandRequest {
+    pub claim: String,
+    pub mechanism: String,
+    pub prior_notes: String,
+    pub existing_urls: Vec<String>,
+}
+
 /// Host-supplied research capability (papers + web).
 #[async_trait]
 pub trait IdeaResearcher: Send + Sync {
@@ -157,6 +181,34 @@ pub trait IdeaResearcher: Send + Sync {
         claim: &str,
         mechanism: &str,
     ) -> Result<PriorWorkCheck, IdeaError>;
+
+    /// Check prior work for a round of claims. Default loops [`Self::check_prior_work`].
+    async fn check_prior_work_batch(
+        &self,
+        _topic: &str,
+        claims: &[(String, String)],
+    ) -> Result<Vec<PriorWorkCheck>, IdeaError> {
+        let mut out = Vec::with_capacity(claims.len());
+        for (claim, mechanism) in claims {
+            out.push(self.check_prior_work(claim, mechanism).await?);
+        }
+        Ok(out)
+    }
+
+    /// Deeper topic research on one stored idea. Default falls back to a topic pass.
+    async fn expand_idea_research(
+        &self,
+        request: &IdeaExpandRequest,
+    ) -> Result<ResearchPassOutput, IdeaError> {
+        let topic = format!("{} {}", request.claim.trim(), request.mechanism.trim());
+        self.research_pass(&ResearchPassRequest::global(
+            ResearchPassKind::Topic,
+            topic,
+            1,
+            request.prior_notes.clone(),
+        ))
+        .await
+    }
 }
 
 /// One relative file written inside the sandbox temporary workspace.
@@ -229,6 +281,7 @@ pub struct RecordedResearchCall {
     pub facet_question: Option<String>,
     pub spark_query: Option<String>,
     pub round: u32,
+    pub prior_notes: String,
 }
 
 /// Deterministic test double for [`IdeaResearcher`].
@@ -238,8 +291,10 @@ pub struct ScriptedResearcher {
     prior_results: Mutex<VecDeque<Result<PriorWorkCheck, IdeaError>>>,
     recorded_passes: Mutex<Vec<RecordedResearchCall>>,
     recorded_prior: Mutex<Vec<(String, String)>>,
+    recorded_expands: Mutex<Vec<IdeaExpandRequest>>,
     default_pass: Option<ResearchPassOutput>,
     default_prior: Option<PriorWorkCheck>,
+    default_expand: Option<ResearchPassOutput>,
 }
 
 impl ScriptedResearcher {
@@ -287,6 +342,19 @@ impl ScriptedResearcher {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    #[must_use]
+    pub fn recorded_expands(&self) -> Vec<IdeaExpandRequest> {
+        self.recorded_expands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn with_default_expand(mut self, out: ResearchPassOutput) -> Self {
+        self.default_expand = Some(out);
+        self
+    }
 }
 
 #[async_trait]
@@ -305,6 +373,7 @@ impl IdeaResearcher for ScriptedResearcher {
                 facet_question: request.facet_question.clone(),
                 spark_query: request.spark_query.clone(),
                 round: request.round,
+                prior_notes: request.prior_notes.clone(),
             });
         if let Some(next) = self
             .pass_results
@@ -331,6 +400,7 @@ impl IdeaResearcher for ScriptedResearcher {
                 url: format!("https://example.org/{slug}"),
                 source: "web".to_string(),
             }],
+            ..ResearchPassOutput::default()
         })
     }
 
@@ -360,6 +430,32 @@ impl IdeaResearcher for ScriptedResearcher {
             sources_ok: vec!["arxiv".to_string(), "web".to_string()],
             sources_failed: Vec::new(),
             incomplete: false,
+        })
+    }
+
+    async fn expand_idea_research(
+        &self,
+        request: &IdeaExpandRequest,
+    ) -> Result<ResearchPassOutput, IdeaError> {
+        self.recorded_expands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(request.clone());
+        if let Some(def) = &self.default_expand {
+            return Ok(def.clone());
+        }
+        Ok(ResearchPassOutput {
+            query: format!("{} {}", request.claim, request.mechanism),
+            notes: format!(
+                "Expanded research for {}. Prior: {}",
+                request.claim, request.prior_notes
+            ),
+            sources: vec![IdeaSource {
+                title: "Expanded source".to_string(),
+                url: "https://example.org/expand".to_string(),
+                source: "web".to_string(),
+            }],
+            ..ResearchPassOutput::default()
         })
     }
 }
